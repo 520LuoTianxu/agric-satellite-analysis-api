@@ -39,7 +39,9 @@ async def phenology(
     land = await db.get(LandParcel, land_id)
     if not land or land.deleted_at is not None:
         raise HTTPException(404, "地块不存在")
-    points = (await load_points(db, [land_id], start, end))[land_id]
+    points = (
+        await load_points(db, [land_id], start, end, include_phenology_candidates=True)
+    )[land_id]
     return {
         "land_id": land_id,
         "start_date": start.isoformat(),

@@ -87,6 +87,26 @@ class AnalysisTests(unittest.TestCase):
             )
         )
 
+    def test_only_neighbor_low_fair_products_are_eligible_for_phenology_review(self):
+        row = {
+            "date": "2025-06-02",
+            "ndvi_avg": 0.25,
+            "source": "uncrtaints_decloud",
+            "decloud_quality": "fair",
+            "decloud_reasons": ["ndvi_below_neighbors"],
+        }
+        self.assertFalse(official_points([row]))
+        picked = official_points(
+            [
+                row,
+                {**row, "date": "2025-06-03", "decloud_reasons": ["rgb_bright"]},
+            ],
+            include_phenology_candidates=True,
+        )
+        self.assertEqual([item["date"] for item in picked], ["2025-06-02"])
+        self.assertTrue(picked[0]["phenology_candidate"])
+        self.assertFalse(picked[0]["official"])
+
     def test_near_dates_require_three_unique_pairs(self):
         series = {
             "A": [point("2025-06-01"), point("2025-06-02"), point("2025-06-03")],
@@ -179,6 +199,11 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             point("2024-03-05", 0.8),
             point("2024-12-10", 0.8),
             point("2025-01-05", 0.5),
+            {
+                **point("2025-02-06", 0.15),
+                "official": False,
+                "phenology_candidate": True,
+            },
             point("2025-03-05", 0.9),
             point("2025-05-05", 1),
         ]
@@ -200,8 +225,8 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                 AsyncMock(return_value={"A": points}),
             ),
             patch(
-                "app.services.parcel_insights.spatial_snapshot",
-                AsyncMock(return_value=None),
+                "app.services.parcel_insights.spatial_snapshots",
+                AsyncMock(return_value={"A": None}),
             ),
         ):
             item = (await build_insights(db, body))["items"][0]
@@ -248,6 +273,59 @@ class SnapshotApiTests(unittest.TestCase):
         app.include_router(router)
         app.dependency_overrides[get_db] = lambda: self.db
         self.client = TestClient(app)
+
+    def test_phenology_endpoint_uses_locally_supported_decloud_boundary(self):
+        self.db.get.return_value = SimpleNamespace(deleted_at=None)
+        dates = [
+            "03-01",
+            "03-11",
+            "03-21",
+            "03-31",
+            "04-10",
+            "04-20",
+            "04-30",
+            "05-10",
+            "05-20",
+            "05-30",
+        ]
+        values = [0.18, 0.20, 0.23, 0.4, 0.61, 0.78, 0.7, 0.53, 0.35, 0.18]
+        rows = [
+            {
+                "land_id": "A",
+                "date": f"2025-{day}",
+                "scene_id": f"raw-{day}",
+                "source": "stac_direct",
+                "ndvi_avg": value,
+                "parcel_cloud_cover_pct": 0,
+                "cloud_cover": 0,
+                "cloud_cover_over_30": False,
+            }
+            for day, value in zip(dates, values)
+        ]
+        rows.append(
+            {
+                "land_id": "A",
+                "date": "2025-03-27",
+                "scene_id": "2025-03-27_decloud",
+                "source": "uncrtaints_decloud",
+                "ndvi_avg": 0.37,
+                "decloud_quality": "good",
+            }
+        )
+        result = MagicMock()
+        result.mappings.return_value.all.return_value = rows
+        self.db.execute.return_value = result
+        response = self.client.get(
+            "/lands/A/phenology",
+            params={"start_date": "2025-03-01", "end_date": "2025-06-01"},
+        )
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["decloud_observation_count"], 1)
+        self.assertEqual(
+            data["windows"][0]["start_interval"], ["2025-03-21", "2025-03-27"]
+        )
+        self.assertTrue(data["windows"][0]["decloud_boundary"])
 
     def test_historical_result_is_saved_and_recent_result_is_not(self):
         result = {"request": request().model_dump(mode="json"), "items": []}
