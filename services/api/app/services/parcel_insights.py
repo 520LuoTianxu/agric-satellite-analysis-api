@@ -30,15 +30,17 @@ def shifted(day: date, year: int) -> date:
         return day.replace(year=year, day=28)
 
 
-def official_points(rows: list[dict]) -> list[dict]:
-    """同日只留一个有效产品，优先清晰原始影像；不让重建重复增加证据数量。"""
+def official_points(
+    rows: list[dict], *, include_phenology_candidates: bool = False
+) -> list[dict]:
+    """同日优先清晰原景，物候分析可额外复核仅因邻期低值降级的去云点。"""
     # SQL按规范列优先并回退旧JSONB，确保不同入库路径使用同一去云/云量来源判据。
     grouped: dict[str, list[dict]] = defaultdict(list)
     for row in rows:
         value = number(row.get("ndvi_avg"))
         if value is None or not -1 <= value <= 1:
             continue
-        if not is_official_optical_product(
+        official = is_official_optical_product(
             **{
                 key: row.get(key)
                 for key in (
@@ -51,14 +53,25 @@ def official_points(rows: list[dict]) -> list[dict]:
                     "parcel_cloud_source",
                 )
             }
-        ):
+        )
+        # 原评分的邻期均值可能跨过收割界线；残云和纹理异常仍由产品质量规则拦截。
+        candidate = (
+            include_phenology_candidates
+            and is_decloud_product(row.get("source"), row.get("scene_id"))
+            and (row.get("decloud_quality") or "").strip().lower() == "fair"
+            and row.get("decloud_reasons") == ["ndvi_below_neighbors"]
+        )
+        if not official and not candidate:
             continue
-        grouped[str(row["date"])[:10]].append(row)
+        grouped[str(row["date"])[:10]].append(
+            {**row, "official": official, "ndvi": value}
+        )
     points = []
     for day, candidates in sorted(grouped.items()):
         row = min(
             candidates,
             key=lambda r: (
+                not r["official"],
                 is_decloud_product(r.get("source"), r.get("scene_id")),
                 number(r.get("parcel_cloud_cover_pct"))
                 if number(r.get("parcel_cloud_cover_pct")) is not None
@@ -69,14 +82,15 @@ def official_points(rows: list[dict]) -> list[dict]:
         points.append(
             {
                 "date": day,
-                "ndvi": number(row["ndvi_avg"]),
-                "ndvi_avg": number(row["ndvi_avg"]),
+                "ndvi": row["ndvi"],
+                "ndvi_avg": row["ndvi"],
                 "evi": number(row.get("evi_avg")),
                 "ndmi": number(row.get("ndmi_avg")),
                 "scene_id": row.get("scene_id"),
                 "source": row.get("source"),
                 "decloud_quality": row.get("decloud_quality"),
-                "official": True,
+                "official": row["official"],
+                **({"phenology_candidate": True} if not row["official"] else {}),
             }
         )
     return points
@@ -240,6 +254,8 @@ async def load_points(
     start: date,
     end: date,
     reference: tuple[date, date] | None = None,
+    *,
+    include_phenology_candidates: bool = False,
 ) -> dict[str, list[dict]]:
     """一次读取目标期和可选参照期的 S2 候选景，再按统一质量口径去重。"""
     # 将所选与参照日期并入同一条地块集合查询，并只取洞察所需字段，避免逐地块往返或扫描整段无关历史。
@@ -259,7 +275,7 @@ async def load_points(
                COALESCE(NULLIF(BTRIM(product_source), ''), NULLIF(BTRIM(pixel_data->>'source'), '')) AS source,
                COALESCE(NULLIF(BTRIM(decloud_quality), ''), NULLIF(BTRIM(pixel_data->>'decloud_quality'), '')) AS decloud_quality,
                COALESCE(NULLIF(BTRIM(parcel_cloud_source), ''), NULLIF(BTRIM(pixel_data->>'parcel_cloud_source'), '')) AS parcel_cloud_source,
-               cloud_cover_over_30
+               cloud_cover_over_30, pixel_data->'decloud_reasons' AS decloud_reasons
         FROM agric_satellite.parcel_scene_products
         WHERE land_id = ANY(:land_ids) AND sensor = 'S2'
           AND ((date BETWEEN :start AND :end) OR (date BETWEEN :ref_start AND :ref_end))
@@ -274,7 +290,12 @@ async def load_points(
     grouped = defaultdict(list)
     for row in rows:
         grouped[row["land_id"]].append(dict(row))
-    return {key: official_points(grouped[key]) for key in land_ids}
+    return {
+        key: official_points(
+            grouped[key], include_phenology_candidates=include_phenology_candidates
+        )
+        for key in land_ids
+    }
 
 
 def _sample_spatial_pixels(valid: list[list[float]]) -> list[list[float]]:
@@ -456,9 +477,19 @@ async def build_insights(db, request: InsightsRequest) -> dict[str, Any]:
                 - request.start_date.year,
             ),
         )
-    all_points = await load_points(
-        db, request.land_ids, request.start_date, request.end_date, reference
+    phenology_points = await load_points(
+        db,
+        request.land_ids,
+        request.start_date,
+        request.end_date,
+        reference,
+        include_phenology_candidates=True,
     )
+    # fair 候选只参与物候复核，报告的指数、像元和同期对比沿用官方产品口径。
+    all_points = {
+        key: [point for point in points if point["official"]]
+        for key, points in phenology_points.items()
+    }
     series = {
         key: [
             p
@@ -502,10 +533,12 @@ async def build_insights(db, request: InsightsRequest) -> dict[str, Any]:
     items = []
     for land_id in request.land_ids:
         land, points = by_id[land_id], series[land_id]
-        phenology = infer_phenology(
-            points, start=request.start_date, end=request.end_date
-        )
         override = request.seasons.get(land_id)
+        phenology = infer_phenology(
+            phenology_points[land_id],
+            start=override.start_date if override else request.start_date,
+            end=override.end_date if override else request.end_date,
+        )
         effective = (
             [
                 {
