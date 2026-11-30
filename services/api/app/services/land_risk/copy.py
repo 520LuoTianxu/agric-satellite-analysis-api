@@ -201,7 +201,7 @@ def compose_headline(
     if lag and lag.get("card_status") == CARD_OBSERVED_ANOMALY:
         headline = lag_copy
         # 稳定条带回放补充到摘要，避免误写成正在扩张。
-        if replay and replay.get("stable") and lag.get("locatable"):
+        if replay and replay.get("replay_ok") and lag.get("locatable"):
             extra = replay_copy["summary"] if replay_copy else ""
             if extra and extra not in headline["summary"]:
                 headline = {

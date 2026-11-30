@@ -1,0 +1,294 @@
+"""API 本机消费已入库的风险输入，下载机仅通过既有回执触发。"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+
+import numpy as np
+from sqlalchemy import select, text
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.orm import Session
+
+from agric_satellite_analysis_common.agri_classify import (
+    effective_cloud_pct,
+    is_decloud_product,
+    is_official_optical_product,
+    lonlat_clear_fraction,
+)
+from agric_satellite_analysis_common.lonlat_pixels import extract_pixels
+from agric_satellite_analysis_common.phenology import infer_phenology, number
+from app.core.database_sync import SyncSession
+from app.core.logging import logger
+from app.models.land_risk import LandRiskJob
+from app.models.tables import Job, LandParcel
+from app.services.land_risk.constants import (
+    ALGORITHM_VERSION,
+    CAP_BUNDLE,
+    SOURCE_S2_CLEAR,
+    SOURCE_S2_DECLOUD,
+)
+from app.services.land_risk.evaluate import BundleInput, SHANGHAI, evaluate_bundle
+from app.services.land_risk.persist import persist_bundle
+from app.services.land_risk.seasons import attribute_seasons, current_season
+from app.services.land_risk.types import (
+    FieldObservation,
+    OpticalWindow,
+    PlantingRecord,
+    QualityInput,
+)
+from app.services.parcel_insights import official_points
+
+_RECOMPUTE_KEY = "stored-products"
+_POLL_SECONDS = 10
+_RECENT_DAYS = 90
+_HISTORY_DAYS = 550
+
+_METADATA_SQL = """
+    SELECT date, scene_id, acquired_at, ingested_at, ndvi_avg, cloud_cover,
+           parcel_cloud_cover_pct, cloud_cover_over_30,
+           COALESCE(NULLIF(BTRIM(product_source), ''), pixel_data->>'source') AS source,
+           COALESCE(NULLIF(BTRIM(decloud_quality), ''), pixel_data->>'decloud_quality') AS decloud_quality,
+           COALESCE(NULLIF(BTRIM(parcel_cloud_source), ''), pixel_data->>'parcel_cloud_source') AS parcel_cloud_source,
+           pixel_data->'decloud_reasons' AS decloud_reasons,
+           pixel_data->>'stac_item_id' AS acquisition_id
+    FROM agric_satellite.parcel_scene_products
+    WHERE land_id = :land AND sensor = 'S2' AND date BETWEEN :start AND :end
+      AND ingested_at <= :as_of AND (acquired_at IS NULL OR acquired_at <= :as_of)
+    ORDER BY date, scene_id
+"""
+_PIXELS_SQL = text("""
+    SELECT date, scene_id, pixel_data
+    FROM agric_satellite.parcel_scene_products
+    WHERE land_id = :land AND sensor = 'S2' AND date BETWEEN :start AND :end
+      AND ingested_at <= :as_of AND (acquired_at IS NULL OR acquired_at <= :as_of)
+""")
+
+
+def schedule_land_risk(session: Session, land_id: str, now: datetime) -> None:
+    """同一地块的多条入库回执合并到一行待算任务。"""
+    stmt = insert(LandRiskJob).values(
+        land_id=land_id,
+        capability=CAP_BUNDLE,
+        algorithm_version=ALGORITHM_VERSION,
+        input_signature=_RECOMPUTE_KEY,
+        status="pending",
+        available_at=now,
+        updated_at=now,
+    )
+    session.execute(
+        stmt.on_conflict_do_update(
+            constraint="land_risk_jobs_uniq",
+            set_={
+                "status": "pending",
+                "available_at": now,
+                "updated_at": now,
+                "attempts": 0,
+                "last_error": None,
+                "completed_at": None,
+            },
+        )
+    )
+
+
+def _stored_plans(
+    session: Session, land_id: str, as_of: datetime
+) -> list[PlantingRecord]:
+    # 补拉影像时用户填写的作季只作计划，取最近一份非空配置。
+    row = session.scalar(
+        select(Job.params_json)
+        .where(
+            Job.land_id == land_id,
+            Job.type == "backfill",
+            Job.created_at <= as_of,
+            Job.status != "failed",
+            Job.params_json["growing_seasons"].astext.is_not(None),
+            Job.params_json["growing_seasons"].astext != "[]",
+        )
+        .order_by(Job.created_at.desc())
+        .limit(1)
+    )
+    plans = []
+    for item in (row or {}).get("growing_seasons") or []:
+        try:
+            start = datetime.fromisoformat(item["start_date"]).date()
+            end = datetime.fromisoformat(item["end_date"]).date()
+        except (KeyError, ValueError, TypeError):
+            continue
+        if end < start:
+            continue
+        crops = item.get("crops") or []
+        plans.append(
+            PlantingRecord(crops[0] if len(crops) == 1 else None, start, end, "plan")
+        )
+    return plans
+
+
+def _scene_observation(
+    row: dict, pixel_data: dict, as_of: datetime
+) -> tuple[FieldObservation, QualityInput]:
+    scene_id = row["scene_id"]
+    decloud = is_decloud_product(row["source"], scene_id)
+    source_type = SOURCE_S2_DECLOUD if decloud else SOURCE_S2_CLEAR
+    observed = row["acquired_at"] or datetime.combine(
+        row["date"], datetime.min.time(), SHANGHAI
+    )
+    pixels = extract_pixels(pixel_data)
+    values = []
+    if not decloud:
+        for pixel in pixels:
+            value = number(pixel.get("NDVI", pixel.get("ndvi")))
+            if (
+                pixel.get("clear") in (1, "1")
+                and value is not None
+                and -1 <= value <= 1
+            ):
+                values.append(value)
+    # 未标云或没有指数值的像元不计入有效覆盖，不能把仅有的均值用作掉队确认。
+    fraction = len(values) / len(pixels) if pixels else None
+    clear_fraction = lonlat_clear_fraction(pixels)
+    cloud = effective_cloud_pct(
+        row["parcel_cloud_cover_pct"],
+        row["cloud_cover"],
+        parcel_cloud_source=row["parcel_cloud_source"],
+        clear_frac=clear_fraction,
+        source=row["source"],
+        scene_id=scene_id,
+    )
+    official = is_official_optical_product(
+        source=row["source"],
+        scene_id=scene_id,
+        decloud_quality=row["decloud_quality"],
+        parcel_cloud_cover_pct=row["parcel_cloud_cover_pct"],
+        cloud_cover=row["cloud_cover"],
+        cloud_cover_over_30=row["cloud_cover_over_30"],
+        parcel_cloud_source=row["parcel_cloud_source"],
+        clear_frac=clear_fraction,
+    )
+    marker = {
+        "source_id": scene_id,
+        "source_type": source_type,
+        "observed_at": observed,
+        "available_at": row["ingested_at"] or as_of,
+        "is_decloud": decloud,
+        "valid_fraction": fraction,
+    }
+    med, p10 = (
+        (float(x) for x in np.quantile(values, [0.5, 0.1])) if values else (None, None)
+    )
+    return FieldObservation(
+        date=row["date"],
+        acquisition_id=row["acquisition_id"] or scene_id,
+        median=med,
+        p10=p10,
+        qualified=official,
+        **marker,
+    ), QualityInput(cloud_fraction=cloud / 100 if cloud is not None else None, **marker)
+
+
+def load_stored_bundle(
+    session: Session, land: LandParcel, as_of: datetime
+) -> BundleInput:
+    """从已经持久化的 S2 元数据和地块像元重建证据，缺少的空间对照保持未知。"""
+    end = as_of.astimezone(SHANGHAI).date()
+    start = end - timedelta(days=_HISTORY_DAYS)
+    query = {"land": land.land_id, "start": start, "end": end, "as_of": as_of}
+    rows = [dict(row) for row in session.execute(text(_METADATA_SQL), query).mappings()]
+
+    optical = [
+        OpticalWindow(
+            datetime.fromisoformat(win["start_date"]).date(),
+            datetime.fromisoformat(win["end_date"]).date(),
+            peak=datetime.fromisoformat(win["peak_date"]).date(),
+        )
+        for win in infer_phenology(
+            official_points(rows, include_phenology_candidates=True),
+            start=start,
+            end=end,
+        )["windows"]
+        if win["start_date"] and win["end_date"]
+    ]
+    records = []
+    sow = land.autumn_sowing_date
+    if sow and sow <= end:
+        records.append(PlantingRecord("冬小麦", sow, None))
+    plans = _stored_plans(session, land.land_id, as_of)
+
+    # 长历史只读取元数据推物候，逐景像元只读当前作季的最近窗口。
+    active = current_season(attribute_seasons(records, plans, optical), end)
+    query["start"] = max(
+        end - timedelta(days=_RECENT_DAYS),
+        datetime.fromisoformat(active["start_date"]).date() if active else start,
+    )
+    meta = {
+        (row["date"], row["scene_id"]): row
+        for row in rows
+        if row["date"] >= query["start"]
+    }
+    observations, quality = [], []
+    result = session.execute(_PIXELS_SQL.execution_options(yield_per=1), query)
+    for row in result.mappings():
+        scene = meta.get((row["date"], row["scene_id"]))
+        if scene:
+            observation, item = _scene_observation(scene, row["pixel_data"], as_of)
+            observations.append(observation)
+            quality.append(item)
+    return BundleInput(
+        land.land_id,
+        as_of,
+        observations=observations,
+        quality=quality,
+        records=records,
+        plans=plans,
+        optical_windows=optical,
+    )
+
+
+def drain_land_risk_once() -> bool:
+    """领一条任务。失败只回滚该次发布，保留任务并延后重试。"""
+    with SyncSession.begin() as session:
+        now = datetime.now(timezone.utc)
+        job = session.scalar(
+            select(LandRiskJob)
+            .where(
+                LandRiskJob.input_signature == _RECOMPUTE_KEY,
+                LandRiskJob.algorithm_version == ALGORITHM_VERSION,
+                LandRiskJob.status == "pending",
+                LandRiskJob.available_at <= now,
+            )
+            .order_by(LandRiskJob.available_at)
+            .limit(1)
+            .with_for_update(skip_locked=True)
+        )
+        if job is None:
+            return False
+        try:
+            with session.begin_nested():
+                land = session.get(LandParcel, job.land_id)
+                if land is not None and land.deleted_at is None:
+                    persist_bundle(
+                        session, evaluate_bundle(load_stored_bundle(session, land, now))
+                    )
+            job.status = "completed"
+            job.completed_at = now
+            job.last_error = None
+        except Exception as exc:
+            job.attempts += 1
+            job.available_at = now + timedelta(
+                seconds=min(300, _POLL_SECONDS * 2 ** min(job.attempts, 5))
+            )
+            job.last_error = f"{type(exc).__name__}: {exc}"[:500]
+            logger.exception("land_risk_recompute_failed", land_id=job.land_id)
+        job.updated_at = now
+        return True
+
+
+async def run_land_risk_worker() -> None:
+    """跟随 API 生命周期轮询，数据库行锁保证多实例不会同时领取同一地块。"""
+    while True:
+        try:
+            if await asyncio.to_thread(drain_land_risk_once):
+                continue
+        except Exception:
+            logger.exception("land_risk_queue_scan_failed")
+        await asyncio.sleep(_POLL_SECONDS)

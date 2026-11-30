@@ -30,6 +30,8 @@ class FieldObservation:
     source_id: str
     source_type: str
     source_version: str = "1"
+    # 同一次卫星过境的不同产品版本只能提供一次独立证据。
+    acquisition_id: str | None = None
     observed_at: datetime | None = None
     available_at: datetime | None = None
     median: float | None = None

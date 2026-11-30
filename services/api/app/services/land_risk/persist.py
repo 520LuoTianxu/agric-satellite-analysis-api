@@ -7,6 +7,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from app.models.land_risk import (
@@ -17,6 +18,7 @@ from app.models.land_risk import (
     LandRiskRevision,
     LandRiskSeasonSnapshot,
 )
+from app.models.tables import LandParcel
 from app.services.land_risk.constants import ALGORITHM_VERSION, CAP_BUNDLE
 
 
@@ -40,11 +42,20 @@ def append_revision(
     frozen = [dict(row) for row in existing]
     if frozen:
         last = frozen[-1]
-        same_input = last.get("input_version") == incoming.get("input_version")
-        same_algo = last.get("algorithm_version") == incoming.get("algorithm_version")
-        same_status = last.get("card_status") == incoming.get("card_status")
-        same_summary = last.get("summary_text") == incoming.get("summary_text")
-        if same_input and same_algo and same_status and same_summary:
+        # 采集时间、判断级别和证据都可能变化，即使首屏文案相同也需要新修订。
+        fields = (
+            "input_version",
+            "algorithm_version",
+            "judgment_status",
+            "card_status",
+            "summary_text",
+            "action_kind",
+            "action_label",
+            "observed_at",
+            "as_of",
+            "evidence",
+        )
+        if all(last.get(key) == incoming.get(key) for key in fields):
             return None, frozen
         revision_no = int(last["revision_no"]) + 1
     else:
@@ -60,7 +71,18 @@ def persist_bundle(session: Session, result: dict[str, Any]) -> dict[str, Any]:
     """幂等写入评估结果。同一事件只追加修订。"""
     land_id = result["land_id"]
     now = datetime.now(timezone.utc)
-    _upsert_job(session, result, now)
+    # 同地块的常规入库和内部补算共用事务锁，保证快照和事件版本按顺序写入。
+    if (
+        session.scalar(
+            select(LandParcel.land_id)
+            .where(LandParcel.land_id == land_id, LandParcel.deleted_at.is_(None))
+            .with_for_update()
+        )
+        is None
+    ):
+        raise ValueError("地块不存在")
+    if not _upsert_job(session, result, now):
+        return {"land_id": land_id, "events": [], "status": "duplicate"}
     _upsert_scenes(session, land_id, result)
     _upsert_seasons(session, result)
     written = []
@@ -70,7 +92,7 @@ def persist_bundle(session: Session, result: dict[str, Any]) -> dict[str, Any]:
     return {"land_id": land_id, "events": written, "status": "published"}
 
 
-def _upsert_job(session: Session, result: dict[str, Any], now: datetime) -> None:
+def _upsert_job(session: Session, result: dict[str, Any], now: datetime) -> bool:
     signature = result.get("input_signature") or result["input_version"]
     row = session.scalar(
         select(LandRiskJob).where(
@@ -94,11 +116,8 @@ def _upsert_job(session: Session, result: dict[str, Any], now: datetime) -> None
             updated_at=now,
         )
         session.add(row)
-        return
-    row.status = "completed"
-    row.completed_at = now
-    row.updated_at = now
-    row.season_id = result.get("season_id") or row.season_id
+        return True
+    return False
 
 
 def _upsert_scenes(session: Session, land_id: str, result: dict[str, Any]) -> None:
@@ -122,11 +141,17 @@ def _upsert_scenes(session: Session, land_id: str, result: dict[str, Any]) -> No
             quality=scene,
         )
         if row is None:
-            session.add(LandRiskEvidenceScene(land_id=land_id, **values, **{
-                "source_type": scene["source_type"],
-                "source_id": scene["source_id"],
-                "source_version": scene["source_version"],
-            }))
+            session.add(
+                LandRiskEvidenceScene(
+                    land_id=land_id,
+                    **values,
+                    **{
+                        "source_type": scene["source_type"],
+                        "source_id": scene["source_id"],
+                        "source_version": scene["source_version"],
+                    },
+                )
+            )
         else:
             for key, value in values.items():
                 setattr(row, key, value)
@@ -139,33 +164,53 @@ def _upsert_seasons(session: Session, result: dict[str, Any]) -> None:
         return
     as_of = parse_time(result["as_of"])
     land_id = result["land_id"]
-    current_ids = {item["season_id"] for item in windows}
     existing = session.scalars(
         select(LandRiskSeasonSnapshot).where(
             LandRiskSeasonSnapshot.land_id == land_id,
             LandRiskSeasonSnapshot.is_current.is_(True),
         )
     ).all()
-    for row in existing:
-        if row.season_id not in current_ids or row.algorithm_version != ALGORITHM_VERSION:
+    latest_cutoff = max((row.as_of for row in existing), default=None)
+    is_current = latest_cutoff is None or as_of >= latest_cutoff
+    if is_current:
+        for row in existing:
             row.is_current = False
+        session.flush()
+
     for item in windows:
-        session.add(
-            LandRiskSeasonSnapshot(
-                land_id=land_id,
-                season_id=item["season_id"],
-                crop_label=item.get("crop_label"),
-                crop_confirmed=bool(item.get("crop_confirmed")),
-                attribution_source=item["attribution_source"],
-                start_date=date.fromisoformat(item["start_date"]),
-                end_date=date.fromisoformat(item["end_date"])
-                if item.get("end_date")
-                else None,
-                confidence=item.get("confidence"),
-                windows=windows,
-                algorithm_version=ALGORITHM_VERSION,
-                as_of=as_of,
-                is_current=True,
+        stmt = insert(LandRiskSeasonSnapshot).values(
+            land_id=land_id,
+            season_id=item["season_id"],
+            crop_label=item.get("crop_label"),
+            crop_confirmed=bool(item.get("crop_confirmed")),
+            attribution_source=item["attribution_source"],
+            start_date=date.fromisoformat(item["start_date"]),
+            end_date=date.fromisoformat(item["end_date"])
+            if item.get("end_date")
+            else None,
+            confidence=item.get("confidence"),
+            windows=windows,
+            algorithm_version=ALGORITHM_VERSION,
+            as_of=as_of,
+            is_current=is_current,
+        )
+        # 相同截止点的迟到资料可刷新作季快照，事件的发布审计仍由独立修订保存。
+        session.execute(
+            stmt.on_conflict_do_update(
+                constraint="land_risk_season_current_uniq",
+                set_={
+                    name: getattr(stmt.excluded, name)
+                    for name in (
+                        "crop_label",
+                        "crop_confirmed",
+                        "attribution_source",
+                        "start_date",
+                        "end_date",
+                        "confidence",
+                        "windows",
+                        "is_current",
+                    )
+                },
             )
         )
 
@@ -180,6 +225,11 @@ def _upsert_event(session: Session, event_doc: dict[str, Any], now: datetime) ->
         )
     )
     incoming = event_doc["revision"]
+    current = (
+        session.get(LandRiskRevision, row.current_revision_id)
+        if row and row.current_revision_id
+        else None
+    )
     if row is None:
         event_id = UUID(event_doc["id"]) if event_doc.get("id") else uuid4()
         row = LandRiskEvent(
@@ -206,8 +256,15 @@ def _upsert_event(session: Session, event_doc: dict[str, Any], now: datetime) ->
                 "algorithm_version": rev.algorithm_version,
                 "card_status": rev.card_status,
                 "summary_text": rev.summary_text,
-                "published_at": rev.published_at.isoformat() if rev.published_at else None,
+                "published_at": rev.published_at.isoformat()
+                if rev.published_at
+                else None,
                 "as_of": rev.as_of.isoformat() if rev.as_of else None,
+                "judgment_status": rev.judgment_status,
+                "action_kind": rev.action_kind,
+                "action_label": rev.action_label,
+                "observed_at": rev.observed_at.isoformat() if rev.observed_at else None,
+                "evidence": rev.evidence,
             }
             for rev in session.scalars(
                 select(LandRiskRevision)
@@ -240,13 +297,18 @@ def _upsert_event(session: Session, event_doc: dict[str, Any], now: datetime) ->
     )
     session.add(revision)
     session.flush()
-    row.current_revision_id = revision.id
-    row.lifecycle = event_doc["lifecycle"]
-    row.updated_at = now
-    if revision.observed_at:
-        row.last_observed_at = revision.observed_at
-        if row.first_observed_at is None:
-            row.first_observed_at = revision.observed_at
+    # 旧截面的回放可以写审计，页面指针只能指向同截面或更新的版本。
+    if current is None or revision.as_of >= current.as_of:
+        row.current_revision_id = revision.id
+        row.lifecycle = event_doc["lifecycle"]
+        row.updated_at = now
+        if revision.observed_at:
+            row.last_observed_at = revision.observed_at
+            if (
+                row.first_observed_at is None
+                or revision.observed_at < row.first_observed_at
+            ):
+                row.first_observed_at = revision.observed_at
     return {
         "event_id": str(row.id),
         "revision_id": str(revision.id),
@@ -266,26 +328,18 @@ def register_input(
     observed_at: datetime | None,
     available_at: datetime,
     payload: dict[str, Any],
-) -> LandRiskInput:
-    row = session.scalar(
-        select(LandRiskInput).where(
-            LandRiskInput.land_id == land_id,
-            LandRiskInput.source_type == source_type,
-            LandRiskInput.source_id == source_id,
-            LandRiskInput.source_version == source_version,
+) -> None:
+    session.execute(
+        insert(LandRiskInput)
+        .values(
+            land_id=land_id,
+            source_type=source_type,
+            source_id=source_id,
+            source_version=source_version,
+            input_signature=input_signature,
+            observed_at=observed_at,
+            available_at=available_at,
+            payload=payload,
         )
+        .on_conflict_do_nothing(constraint="land_risk_inputs_uniq")
     )
-    if row is not None:
-        return row
-    row = LandRiskInput(
-        land_id=land_id,
-        source_type=source_type,
-        source_id=source_id,
-        source_version=source_version,
-        input_signature=input_signature,
-        observed_at=observed_at,
-        available_at=available_at,
-        payload=payload,
-    )
-    session.add(row)
-    return row

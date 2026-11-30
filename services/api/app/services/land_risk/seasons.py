@@ -25,14 +25,15 @@ def _is_winter_wheat(crop: str | None) -> bool:
     return bool(key and (key in WINTER_WHEAT_KEYS or "冬小麦" in (crop or "")))
 
 
-def _season_id(prefix: str, start: date, end: date | None, given: str | None) -> str:
+def _season_id(prefix: str, start: date, given: str | None) -> str:
     if given:
         return given
-    end_s = end.isoformat() if end else "open"
-    return f"{prefix}:{start.isoformat()}:{end_s}"
+    return f"{prefix}:{start.isoformat()}"
 
 
-def _overlaps(a_start: date, a_end: date | None, b_start: date, b_end: date | None) -> bool:
+def _overlaps(
+    a_start: date, a_end: date | None, b_start: date, b_end: date | None
+) -> bool:
     a_stop = a_end or date.max
     b_stop = b_end or date.max
     return a_start <= b_stop and b_start <= a_stop
@@ -68,18 +69,71 @@ def _merge_overwinter(windows: list[OpticalWindow]) -> list[OpticalWindow]:
                 end=nxt.end,
                 peak=nxt.peak or cur.peak,
                 valley=cur.valley or nxt.valley,
-                amplitude=max(filter(None, [cur.amplitude, nxt.amplitude]), default=None),
+                amplitude=max(
+                    filter(None, [cur.amplitude, nxt.amplitude]), default=None
+                ),
             )
             # 前窗秋峰、后窗春峰，中间停顿不超过一个越冬季。
             autumn_start = cur.start.month >= 9 or cur.start.month <= 1
             spring_end = 3 <= nxt.end.month <= 7
-            if autumn_start and spring_end and gap <= 80 and _looks_like_overwinter(combined):
+            if (
+                autumn_start
+                and spring_end
+                and gap <= 80
+                and _looks_like_overwinter(combined)
+            ):
                 merged.append(combined)
                 i += 2
                 continue
         merged.append(cur)
         i += 1
     return merged
+
+
+def _same_season(record: PlantingRecord, plan: PlantingRecord) -> bool:
+    if record.season_id and plan.season_id:
+        return record.season_id == plan.season_id
+    a, b = _norm_crop(record.crop), _norm_crop(plan.crop)
+    generic_wheat = {"wheat", "小麦"}
+    same_wheat = (
+        _is_winter_wheat(a) and (_is_winter_wheat(b) or b in generic_wheat)
+    ) or (_is_winter_wheat(b) and a in generic_wheat)
+    if a and b and a != b and not same_wheat:
+        return False
+    record_day = record.sow_date or record.harvest_date
+    plan_start = plan.sow_date or plan.harvest_date
+    return bool(
+        record_day
+        and plan_start
+        and (
+            abs((record_day - plan_start).days) <= 35
+            or (plan.harvest_date and plan_start <= record_day <= plan.harvest_date)
+        )
+    )
+
+
+def _documented_window(
+    item: PlantingRecord, plan: PlantingRecord | None, *, is_plan: bool = False
+) -> SeasonWindow:
+    start = item.sow_date or (plan and plan.sow_date) or item.harvest_date
+    assert start is not None
+    end = item.harvest_date or (plan and plan.harvest_date)
+    # 错配或未填的收割日期保留为未知。
+    if end is not None and end < start:
+        end = None
+    crop = item.crop or (plan and plan.crop)
+    source = ATTR_PLAN if is_plan else ATTR_RECORD
+    return SeasonWindow(
+        season_id=_season_id(
+            source, start, item.season_id or (plan and plan.season_id)
+        ),
+        start=start,
+        end=end,
+        crop_label=crop,
+        crop_confirmed=bool(crop),
+        attribution_source=source,
+        confidence="medium" if is_plan else "high",
+    )
 
 
 def attribute_seasons(
@@ -93,47 +147,31 @@ def attribute_seasons(
     optical_windows = list(optical_windows or [])
 
     windows: list[SeasonWindow] = []
-    if records:
-        for rec in sorted(records, key=lambda r: r.sow_date or r.harvest_date or date.min):
-            start = rec.sow_date or rec.harvest_date
-            assert start is not None
-            end = rec.harvest_date
-            if _is_winter_wheat(rec.crop) and rec.sow_date and rec.harvest_date:
-                # 冬小麦秋播到次年麦收是同一季。
-                if rec.harvest_date < rec.sow_date:
-                    end = rec.harvest_date
-            windows.append(
-                SeasonWindow(
-                    season_id=_season_id("record", start, end, rec.season_id),
-                    start=start,
-                    end=end,
-                    crop_label=rec.crop,
-                    crop_confirmed=True,
-                    attribution_source=ATTR_RECORD,
-                    confidence="high",
-                )
+    if records or plans:
+        # 每一茬各自取证。实绩只覆盖匹配的计划，保留轮作里的其它茬。
+        matched_plans: set[int] = set()
+        for rec in sorted(records, key=lambda r: r.sow_date or r.harvest_date):
+            match = next(
+                (
+                    (index, plan)
+                    for index, plan in enumerate(plans)
+                    if index not in matched_plans and _same_season(rec, plan)
+                ),
+                None,
             )
-        source = ATTR_RECORD
-        crop_confirmed = True
-        unconfirmed_dual = False
-    elif plans:
-        for rec in sorted(plans, key=lambda r: r.sow_date or r.harvest_date or date.min):
-            start = rec.sow_date or rec.harvest_date
-            assert start is not None
-            end = rec.harvest_date
-            windows.append(
-                SeasonWindow(
-                    season_id=_season_id("plan", start, end, rec.season_id),
-                    start=start,
-                    end=end,
-                    crop_label=rec.crop,
-                    crop_confirmed=bool(rec.crop),
-                    attribution_source=ATTR_PLAN,
-                    confidence="medium",
-                )
-            )
-        source = ATTR_PLAN
-        crop_confirmed = all(w.crop_confirmed for w in windows) and bool(windows)
+            plan = match[1] if match else None
+            if match:
+                matched_plans.add(match[0])
+            windows.append(_documented_window(rec, plan))
+        windows.extend(
+            _documented_window(plan, None, is_plan=True)
+            for index, plan in enumerate(plans)
+            if index not in matched_plans
+        )
+        windows.sort(key=lambda win: win.start)
+        # 只有播种记录的作季仍是开放边界，但归属不能延伸到下一茬播种之后。
+        source = ATTR_RECORD if records else ATTR_PLAN
+        crop_confirmed = bool(windows) and all(win.crop_confirmed for win in windows)
         unconfirmed_dual = False
     else:
         merged = _merge_overwinter(optical_windows)
@@ -141,7 +179,7 @@ def attribute_seasons(
             overwinter = _looks_like_overwinter(win)
             windows.append(
                 SeasonWindow(
-                    season_id=_season_id("optical", win.start, win.end, None),
+                    season_id=_season_id("optical", win.start, None),
                     start=win.start,
                     end=win.end,
                     crop_label="越冬作物" if overwinter else None,
@@ -202,10 +240,13 @@ def current_season(
         for item in windows:
             if item.get("season_id") == preferred_id:
                 return item
-    for item in windows:
+    for item in reversed(windows):
         start = date.fromisoformat(item["start_date"])
-        end_s = item.get("end_date")
-        end = date.fromisoformat(end_s) if end_s else start + timedelta(days=365)
-        if start <= as_of <= end:
-            return item
-    return windows[-1] if windows else None
+        end = (
+            date.fromisoformat(item["end_date"])
+            if item.get("end_date")
+            else start + timedelta(days=365)
+        )
+        if start <= as_of:
+            return item if as_of <= end else None
+    return None

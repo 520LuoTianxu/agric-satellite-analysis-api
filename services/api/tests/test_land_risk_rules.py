@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import unittest
 from datetime import date, datetime, timezone
+from dataclasses import replace
 
 from app.services.land_risk.constants import (
     CARD_INSUFFICIENT_DATA,
@@ -19,7 +20,7 @@ from app.services.land_risk.growth_lag import assess_growth_lag
 from app.services.land_risk.patch_replay import assess_patch_replay
 from app.services.land_risk.persist import append_revision
 from app.services.land_risk.quality import assess_scene, coverage_status
-from app.services.land_risk.seasons import attribute_seasons
+from app.services.land_risk.seasons import attribute_seasons, current_season
 from app.services.land_risk.types import (
     FieldObservation,
     OpticalWindow,
@@ -62,7 +63,10 @@ def obs(
         patch_area_ha=patch_area,
         patch_label=label,
         common_coverage_fraction=coverage,
-        patch_geojson={"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 0]]]}
+        patch_geojson={
+            "type": "Polygon",
+            "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 0]]],
+        }
         if patch_area
         else None,
     )
@@ -99,8 +103,20 @@ class GrowthLagTests(unittest.TestCase):
         # 2 km 环给出参考中位，但标明不是同作物，不得出排名或对照掉队。
         result = assess_growth_lag(
             [
-                obs("2023-04-07", p10=0.32, ref_median=0.40, same_crop=False, sample_n=12),
-                obs("2023-05-22", p10=0.35, ref_median=0.42, same_crop=False, sample_n=12),
+                obs(
+                    "2023-04-07",
+                    p10=0.32,
+                    ref_median=0.40,
+                    same_crop=False,
+                    sample_n=12,
+                ),
+                obs(
+                    "2023-05-22",
+                    p10=0.35,
+                    ref_median=0.42,
+                    same_crop=False,
+                    sample_n=12,
+                ),
             ]
         )
         self.assertFalse(result["ranking"]["available"])
@@ -121,6 +137,31 @@ class GrowthLagTests(unittest.TestCase):
         )
         self.assertEqual(second["judgment_status"], JUDGMENT_OBSERVED)
         self.assertTrue(second["locatable"])
+
+    def test_confirmation_uses_consecutive_independent_clear_scenes(self):
+        a = obs("2025-07-01", p10=0.32)
+        b = obs("2025-07-11", p10=0.35)
+        normal = obs("2025-07-06")
+        fixtures = {
+            "same scene": [a, a],
+            "different scenes on the same day": [
+                a,
+                replace(a, source_id="another-tile"),
+            ],
+            "normal in between": [a, normal, b],
+            "missing coverage": [
+                replace(a, valid_fraction=None),
+                replace(b, valid_fraction=None),
+            ],
+            "decloud source type": [
+                replace(a, source_type="s2_decloud"),
+                replace(b, source_type="s2_decloud"),
+            ],
+        }
+        for name, observations in fixtures.items():
+            with self.subTest(name=name):
+                self.assertFalse(assess_growth_lag(observations)["confirmed"])
+        self.assertTrue(assess_growth_lag([a, b])["confirmed"])
 
     def test_insufficient_observations_are_not_no_risk(self):
         result = assess_growth_lag(
@@ -162,8 +203,12 @@ class SeasonTests(unittest.TestCase):
                 )
             ],
             optical_windows=[
-                OpticalWindow(date(2024, 11, 17), date(2025, 1, 20), peak=date(2024, 12, 10)),
-                OpticalWindow(date(2025, 2, 10), date(2025, 6, 27), peak=date(2025, 4, 28)),
+                OpticalWindow(
+                    date(2024, 11, 17), date(2025, 1, 20), peak=date(2024, 12, 10)
+                ),
+                OpticalWindow(
+                    date(2025, 2, 10), date(2025, 6, 27), peak=date(2025, 4, 28)
+                ),
             ],
         )
         self.assertEqual(len(result["windows"]), 1)
@@ -175,8 +220,12 @@ class SeasonTests(unittest.TestCase):
         result = attribute_seasons(
             [],
             optical_windows=[
-                OpticalWindow(date(2024, 11, 17), date(2025, 1, 15), peak=date(2024, 12, 10)),
-                OpticalWindow(date(2025, 2, 20), date(2025, 6, 27), peak=date(2025, 4, 28)),
+                OpticalWindow(
+                    date(2024, 11, 17), date(2025, 1, 15), peak=date(2024, 12, 10)
+                ),
+                OpticalWindow(
+                    date(2025, 2, 20), date(2025, 6, 27), peak=date(2025, 4, 28)
+                ),
             ],
         )
         self.assertEqual(len(result["windows"]), 1)
@@ -185,12 +234,35 @@ class SeasonTests(unittest.TestCase):
         self.assertEqual(result["windows"][0]["start_date"], "2024-11-17")
         self.assertEqual(result["windows"][0]["end_date"], "2025-06-27")
 
+    def test_wheat_record_preserves_maize_plan_during_turnover(self):
+        wheat = PlantingRecord(
+            "冬小麦", date(2024, 10, 12), date(2025, 6, 10), season_id="wheat"
+        )
+        maize = PlantingRecord(
+            "夏玉米",
+            date(2025, 6, 20),
+            date(2025, 9, 30),
+            source="plan",
+            season_id="maize",
+        )
+        result = attribute_seasons([wheat], [wheat, maize])
+        self.assertEqual(
+            [w["season_id"] for w in result["windows"]], ["wheat", "maize"]
+        )
+        self.assertEqual(result["windows"][1]["attribution_source"], "plan")
+        self.assertIsNone(current_season(result, date(2025, 6, 15)))
+        self.assertEqual(current_season(result, date(2025, 7, 1))["season_id"], "maize")
+
     def test_two_windows_without_records_stay_unconfirmed(self):
         result = attribute_seasons(
             [],
             optical_windows=[
-                OpticalWindow(date(2025, 6, 27), date(2025, 9, 13), peak=date(2025, 8, 1)),
-                OpticalWindow(date(2025, 11, 12), date(2026, 1, 10), peak=date(2025, 12, 1)),
+                OpticalWindow(
+                    date(2025, 6, 27), date(2025, 9, 13), peak=date(2025, 8, 1)
+                ),
+                OpticalWindow(
+                    date(2025, 11, 12), date(2026, 1, 10), peak=date(2025, 12, 1)
+                ),
             ],
         )
         self.assertGreaterEqual(len(result["windows"]), 2)
@@ -226,6 +298,20 @@ class RevisionAuditTests(unittest.TestCase):
         self.assertEqual(all_rows[0]["as_of"], first["as_of"])
         self.assertEqual(all_rows[0]["summary_text"], "正在等待更新")
 
+    def test_late_geometry_with_same_summary_appends_revision(self):
+        first = {
+            "revision_no": 1,
+            "as_of": "2025-07-12T08:00:00+00:00",
+            "input_version": "v1",
+            "summary_text": "长势持续偏低",
+            "card_status": CARD_OBSERVED_ANOMALY,
+            "evidence": {"patch": "west"},
+        }
+        incoming = {**first, "evidence": {"patch": "east"}}
+        new, revisions = append_revision([first], incoming)
+        self.assertEqual(new["revision_no"], 2)
+        self.assertEqual(revisions[0]["evidence"], {"patch": "west"})
+
     def test_identical_input_is_idempotent(self):
         row = {
             "revision_no": 1,
@@ -244,9 +330,7 @@ class BundleHeadlineTests(unittest.TestCase):
         payload = BundleInput(
             land_id="24561",
             as_of=datetime(2023, 8, 26, tzinfo=timezone.utc),
-            observations=[
-                obs("2023-07-26", qualified=True, p10=0.55, median=0.60)
-            ],
+            observations=[obs("2023-07-26", qualified=True, p10=0.55, median=0.60)],
             quality=[
                 QualityInput(
                     source_id="2023-07-26",
@@ -265,9 +349,72 @@ class BundleHeadlineTests(unittest.TestCase):
         self.assertIn("资料不足", result["headline"]["summary"])
         self.assertNotIn("无风险", result["headline"]["summary"])
 
+    def test_season_and_cutoff_reject_previous_future_and_late_observations(self):
+        wheat = PlantingRecord(
+            "冬小麦", date(2024, 10, 1), date(2025, 6, 10), season_id="wheat"
+        )
+        maize = PlantingRecord(
+            "夏玉米", date(2025, 6, 20), date(2025, 9, 28), season_id="maize"
+        )
+        clear = obs("2025-07-11", p10=0.32)
+        late = replace(
+            obs("2025-07-15", p10=0.32),
+            available_at=datetime(2025, 7, 24, tzinfo=timezone.utc),
+        )
+        as_of = datetime(2025, 7, 20, tzinfo=timezone.utc)
+        result = evaluate_bundle(
+            BundleInput(
+                "land",
+                as_of,
+                observations=[
+                    clear,
+                    late,
+                    obs("2025-05-07", p10=0.32),
+                    obs("2025-07-22", p10=0.32),
+                ],
+                records=[wheat],
+                plans=[maize],
+            )
+        )
+        self.assertEqual(result["season_id"], "maize")
+        self.assertEqual(
+            [f["date"] for f in result["growth_lag"]["flags"]], ["2025-07-11"]
+        )
+        self.assertFalse(result["growth_lag"]["confirmed"])
+        self.assertEqual(result["coverage"]["gap_days"], 9)
+        self.assertEqual(
+            result["events"][0]["revision"]["observed_at"],
+            clear.observed_at.isoformat(),
+        )
+        self.assertEqual(
+            result["events"][-1]["revision"]["evidence"]["headline"], result["headline"]
+        )
+
+    def test_failed_or_late_scene_quality_blocks_confirmation(self):
+        a, b = obs("2025-07-10", p10=0.32), obs("2025-07-11", p10=0.35)
+        cutoff = datetime(2025, 7, 12, tzinfo=timezone.utc)
+        quality = QualityInput(
+            a.source_id,
+            a.source_type,
+            observed_at=a.observed_at,
+            available_at=cutoff,
+            valid_fraction=0.2,
+        )
+        for item in (
+            quality,
+            replace(quality, available_at=datetime(2025, 7, 13, tzinfo=timezone.utc)),
+        ):
+            result = evaluate_bundle(
+                BundleInput("land", cutoff, observations=[a, b], quality=[item])
+            )
+            self.assertEqual(result["growth_lag"]["usable_count"], 1)
+            self.assertFalse(result["growth_lag"]["confirmed"])
+
     def test_compose_headline_never_says_wuxianfeng_for_gaps(self):
         coverage = coverage_status(None, date(2026, 11, 29))
-        headline = compose_headline(coverage=coverage, lag=None, replay=None, season=None)
+        headline = compose_headline(
+            coverage=coverage, lag=None, replay=None, season=None
+        )
         self.assertEqual(headline["card_status"], CARD_WAITING_INPUT)
         self.assertNotIn("无风险", headline["summary"])
 

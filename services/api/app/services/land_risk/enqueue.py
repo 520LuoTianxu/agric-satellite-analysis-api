@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
+from math import isfinite
 from typing import Any
 
 from app.core.logging import logger
 from app.services.land_risk.constants import (
-    ALGORITHM_VERSION,
     SOURCE_S1,
     SOURCE_S2_CLEAR,
     SOURCE_S2_DECLOUD,
@@ -63,9 +63,14 @@ def parse_bundle_payload(land_id: str, body: dict[str, Any]) -> BundleInput:
         observations.append(
             FieldObservation(
                 date=day,
-                source_id=str(raw.get("source_id") or raw.get("scene_id") or day.isoformat()),
+                source_id=str(
+                    raw.get("source_id") or raw.get("scene_id") or day.isoformat()
+                ),
                 source_type=str(raw.get("source_type") or SOURCE_S2_CLEAR),
                 source_version=str(raw.get("source_version") or "1"),
+                acquisition_id=str(raw["acquisition_id"])
+                if raw.get("acquisition_id")
+                else None,
                 observed_at=_dt(raw.get("observed_at")),
                 available_at=_dt(raw.get("available_at")) or as_of,
                 median=_float(raw.get("median")),
@@ -123,7 +128,9 @@ def parse_bundle_payload(land_id: str, body: dict[str, Any]) -> BundleInput:
         start = _day(raw.get("start") or raw.get("start_date"))
         end = _day(raw.get("end") or raw.get("end_date") or start)
         if start and end:
-            rains.append(RainWindow(start=start, end=end, amount_mm=_float(raw.get("amount_mm"))))
+            rains.append(
+                RainWindow(start=start, end=end, amount_mm=_float(raw.get("amount_mm")))
+            )
     return BundleInput(
         land_id=land_id,
         as_of=as_of,
@@ -158,9 +165,10 @@ def _float(value: Any) -> float | None:
     if value is None or value == "":
         return None
     try:
-        return float(value)
+        parsed = float(value)
     except (TypeError, ValueError):
         return None
+    return parsed if isfinite(parsed) else None
 
 
 def _int(value: Any) -> int | None:
@@ -179,10 +187,13 @@ def evaluate_and_persist(session, land_id: str, body: dict[str, Any]) -> dict[st
     return {**result, "persist": persisted}
 
 
-def evaluate_from_envelope(envelope: dict[str, Any], stats: dict[str, Any]) -> dict[str, Any] | None:
-    """场景或天气入库成功后调用。没有结构化观测时只登记输入，不编造结论。"""
+def evaluate_from_envelope(
+    envelope: dict[str, Any], stats: dict[str, Any]
+) -> dict[str, Any] | None:
+    """持久化回执后登记输入。有普通影像时只提交后台任务。"""
     from app.core.config import settings
     from app.core.database_sync import SyncSession
+    from app.services.land_risk.worker import schedule_land_risk
 
     if not getattr(settings, "land_risk_eval_enabled", False):
         return None
@@ -200,8 +211,12 @@ def evaluate_from_envelope(envelope: dict[str, Any], stats: dict[str, Any]) -> d
         int(oss_stats.get("weather_upserts") or 0),
     )
     if scene_upserts <= 0 and oss_scene_upserts <= 0 and weather_upserts <= 0:
-        extras = envelope.get("extras") if isinstance(envelope.get("extras"), dict) else {}
-        if not extras.get("risk_observations") and not envelope.get("risk_observations"):
+        extras = (
+            envelope.get("extras") if isinstance(envelope.get("extras"), dict) else {}
+        )
+        if not extras.get("risk_observations") and not envelope.get(
+            "risk_observations"
+        ):
             return None
 
     extras = envelope.get("extras") if isinstance(envelope.get("extras"), dict) else {}
@@ -215,10 +230,17 @@ def evaluate_from_envelope(envelope: dict[str, Any], stats: dict[str, Any]) -> d
         or (payload.get("land_id") if isinstance(payload, dict) else None)
         or envelope.get("land_id")
     )
-    if not land_id:
+    land_ids = sorted(
+        {str(item) for item in stats.get("scene_land_ids") or [] if item}
+        | ({str(land_id)} if land_id else set())
+    )
+    if not land_ids:
         return None
     sensor = str(
-        extras.get("sensor") or result.get("sensor") or (payload or {}).get("sensor") or ""
+        extras.get("sensor")
+        or result.get("sensor")
+        or (payload or {}).get("sensor")
+        or ""
     ).upper()
     source_type = SOURCE_S2_CLEAR
     if sensor == "S1":
@@ -232,37 +254,50 @@ def evaluate_from_envelope(envelope: dict[str, Any], stats: dict[str, Any]) -> d
         or result.get("scene_id")
         or (payload or {}).get("scene_id")
         or extras.get("product_id")
+        or result.get("date")
+        or extras.get("date")
         or "unknown"
     )
-    source_version = str(extras.get("source_version") or result.get("source_version") or "1")
+    source_version = str(
+        extras.get("source_version") or result.get("source_version") or "1"
+    )
     available_at = _dt(extras.get("available_at")) or datetime.now(timezone.utc)
-    observed_at = _dt(extras.get("acquired_at") or extras.get("observed_at") or result.get("date"))
+    observed_at = _dt(
+        extras.get("acquired_at") or extras.get("observed_at") or result.get("date")
+    )
     risk_body = extras.get("risk_observations") or envelope.get("risk_observations")
     session = SyncSession()
     try:
-        register_input(
-            session,
-            land_id=str(land_id),
-            source_type=source_type,
-            source_id=source_id,
-            source_version=source_version,
-            input_signature=f"{source_type}:{source_id}:{source_version}",
-            observed_at=observed_at,
-            available_at=available_at,
-            payload={"sensor": sensor, "stats_keys": list(stats)[:20]},
-        )
+        queued = []
+        for target in land_ids:
+            # 多地块入库只重算各自的数据，结构化证据只能用于报送时声明的地块。
+            if not isinstance(risk_body, dict) or target != str(land_id):
+                schedule_land_risk(session, target, datetime.now(timezone.utc))
+                queued.append(target)
+            register_input(
+                session,
+                land_id=target,
+                source_type=source_type,
+                source_id=source_id,
+                source_version=source_version,
+                input_signature=f"{source_type}:{source_id}:{source_version}",
+                observed_at=observed_at,
+                available_at=available_at,
+                payload={"sensor": sensor, "stats_keys": list(stats)[:20]},
+            )
         published = None
-        if isinstance(risk_body, dict):
+        if land_id and isinstance(risk_body, dict):
             published = evaluate_and_persist(session, str(land_id), risk_body)
         session.commit()
-        return {"land_id": str(land_id), "registered": True, "published": bool(published)}
+        return {
+            "land_ids": land_ids,
+            "registered": True,
+            "queued": queued,
+            "published": bool(published),
+        }
     except Exception as exc:
         session.rollback()
-        logger.exception("land_risk_enqueue_failed", land_id=str(land_id), error=str(exc))
-        return {"land_id": str(land_id), "registered": False, "error": "enqueue_failed"}
+        logger.exception("land_risk_enqueue_failed", land_ids=land_ids, error=str(exc))
+        return {"land_ids": land_ids, "registered": False, "error": "enqueue_failed"}
     finally:
         session.close()
-
-
-# 给测试和静态检查一个稳定导出。
-ALGORITHM_VERSION_REF = ALGORITHM_VERSION

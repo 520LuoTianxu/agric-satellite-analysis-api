@@ -110,6 +110,8 @@ def assess_patch_replay(
         "later_area_ha": a1,
         "earlier_date": earlier.date.isoformat(),
         "later_date": later.date.isoformat(),
+        "earlier_source_id": earlier.source_id,
+        "later_source_id": later.source_id,
         "earlier_label": earlier.patch_label,
         "later_label": later.patch_label,
         "earlier_geojson": earlier.patch_geojson,
