@@ -53,6 +53,8 @@ from app.routers import (
     satellite_batch,
     biweekly,
     autumn_emergence,
+    land_risk,
+    internal_land_risk,
 )
 
 
@@ -224,6 +226,7 @@ app.include_router(harvest_report.router, prefix=PREFIX)  # 全部地块收获�
 app.include_router(monitoring.router, prefix=PREFIX, tags=["monitoring"])
 app.include_router(jobs.router, prefix=PREFIX, tags=["jobs"])
 app.include_router(alerts.router, prefix=PREFIX, tags=["alerts"])
+app.include_router(land_risk.router, prefix=PREFIX, tags=["land-risk"])
 app.include_router(scouting.router, prefix=PREFIX, tags=["scouting"])
 app.include_router(share.router, prefix=PREFIX, tags=["share"])
 app.include_router(uploads.router, prefix=PREFIX, tags=["uploads"])
@@ -238,6 +241,7 @@ app.include_router(internal_jobs.router, prefix=PREFIX)
 app.include_router(internal_decloud_schedules.router, prefix=PREFIX)
 app.include_router(internal_agri.router, prefix=PREFIX)
 app.include_router(internal_results.router, prefix=PREFIX)
+app.include_router(internal_land_risk.router, prefix=PREFIX)
 app.include_router(internal_biweekly.router, prefix=PREFIX)
 app.include_router(internal_schedule.router, prefix=PREFIX)
 app.include_router(admin_ops.router, prefix=PREFIX)

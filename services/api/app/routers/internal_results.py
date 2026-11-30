@@ -90,6 +90,14 @@ async def apply_results(
             await asyncio.to_thread(evaluate_alerts_for_scene_result, envelope, stats)
         except Exception as exc:
             logger.exception("internal_scene_alert_evaluation_failed", error=str(exc))
+        try:
+            from app.services.land_risk.enqueue import evaluate_from_envelope
+
+            await asyncio.to_thread(evaluate_from_envelope, envelope, stats)
+        except Exception as risk_exc:
+            logger.exception(
+                "internal_scene_land_risk_evaluation_failed", error=str(risk_exc)
+            )
     return ApplyResponse(ok=ok, stats=stats)
 
 
