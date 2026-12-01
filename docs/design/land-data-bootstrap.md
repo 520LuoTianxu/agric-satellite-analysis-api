@@ -22,3 +22,12 @@
 全局 `LAND_RISK_EVAL_ENABLED` 与预警投影/推送开关保持默认关闭。调用本接口即为该地块、该时间窗显式登记风险任务；后续落在窗口内的回执在全局开关关闭时也会继续登记，但不会因此打开全量自动评估。
 
 缺测不写「无风险」。不编造产量、受灾面积、氮或有机碳。
+
+## 窗口内已有数据跳过、只补缺口
+
+不要因为地块曾经有过任何数据就把整段请求跳掉。判定单位是请求时间窗内的产品或日期：
+
+- 卫星：查询 `parcel_scene_products` 中该窗、该传感器的已入库非去云日期。按既有 10km `satellite_batch` 切块规划后，整段日期都已入库的块不再下发 work_items；只为仍有缺失日期或缺失传感器的块排队，且 `force=False`，下载机不会重下已有日期。若所有块都已覆盖，则 `skipped`，原因 `satellite_already_present`。
+- 天气：在 Open-Meteo 归档窗口内，已有可用 `weather_daily`（至少有气温或降水）的日期跳过，只为缺失日（合并成连续缺口）下发 `weather_backfill`。窗口日全部已有则 `skipped`，原因 `weather_already_present`。
+- 土壤：现有管线刷新当前剖面，不是历史序列。已有可用 `soil_field_summary` 或 `soil_profiles` 时 `skipped`，原因 `soil_profile_present`，不会假装拉历史土壤，也不编造 NPK/有机碳。
+- 风险：若已有基于相同已入库产品完成或在途的 `stored-products` 任务，且此后没有更新的影像入库或天气更新，则 `skipped`（`risk_already_evaluated` 或 `risk_already_queued`）。新产品到位或输入变更时仍登记。缺测不写「无风险」。
