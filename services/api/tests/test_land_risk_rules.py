@@ -5,6 +5,8 @@ from __future__ import annotations
 import unittest
 from datetime import date, datetime, timezone
 from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 from app.services.land_risk.constants import (
     CARD_INSUFFICIENT_DATA,
@@ -18,7 +20,7 @@ from app.services.land_risk.copy import compose_headline, coverage_copy
 from app.services.land_risk.evaluate import BundleInput, evaluate_bundle
 from app.services.land_risk.growth_lag import assess_growth_lag
 from app.services.land_risk.patch_replay import assess_patch_replay
-from app.services.land_risk.persist import append_revision
+from app.services.land_risk.persist import _retain_last_patch_replay, append_revision
 from app.services.land_risk.quality import assess_scene, coverage_status
 from app.services.land_risk.seasons import attribute_seasons, current_season
 from app.services.land_risk.types import (
@@ -189,6 +191,62 @@ class PatchReplayTests(unittest.TestCase):
         self.assertFalse(result["expanding"])
         self.assertEqual(result["card_status"], CARD_INSUFFICIENT_DATA)
         self.assertEqual(result["reason"], "insufficient_common_coverage")
+
+
+class PatchPublicationTests(unittest.TestCase):
+    def test_basic_recompute_retains_one_published_pair_and_its_dates(self):
+        structured = [
+            obs("2025-07-01", p10=0.32, patch_area=2.1),
+            obs("2025-07-06", p10=0.32, patch_area=2.1),
+        ]
+        first = evaluate_bundle(
+            BundleInput(
+                "A",
+                datetime(2025, 7, 7, tzinfo=timezone.utc),
+                observations=structured,
+                patch_iou=0.8,
+                common_coverage_fraction=0.9,
+            )
+        )
+        old = next(
+            e["revision"]
+            for e in first["events"]
+            if e["risk_type"] == "patch_expansion"
+        )
+        self.assertTrue(old["evidence"]["patch_replay"]["replay_ok"])
+
+        ordinary = evaluate_bundle(
+            BundleInput(
+                "A",
+                datetime(2025, 7, 10, tzinfo=timezone.utc),
+                observations=[obs("2025-07-01", p10=0.32), obs("2025-07-06", p10=0.32)],
+            )
+        )
+        session = Mock()
+        session.scalar.return_value = SimpleNamespace(
+            evidence=old["evidence"],
+            as_of=datetime.fromisoformat(old["as_of"]),
+            observed_at=datetime.fromisoformat(old["observed_at"]),
+            judgment_status=old["judgment_status"],
+        )
+        _retain_last_patch_replay(session, ordinary)
+
+        replay = ordinary["patch_replay"]
+        self.assertTrue(replay["awaiting_update"])
+        self.assertEqual(replay["pending_reason"], "need_two_dates")
+        self.assertEqual(replay["later_date"], "2025-07-06")
+        self.assertEqual(replay["later_geojson"], structured[1].patch_geojson)
+        self.assertNotIn("awaiting_update", old["evidence"]["patch_replay"])
+        headline = ordinary["headline"]
+        self.assertEqual(headline["action_kind"], "compare_patches")
+        self.assertIn("等待新的合格对照影像", headline["summary"])
+        revision = next(
+            e["revision"]
+            for e in ordinary["events"]
+            if e["risk_type"] == "patch_expansion"
+        )
+        self.assertEqual(revision["judgment_status"], JUDGMENT_OBSERVED)
+        self.assertEqual(revision["card_status"], CARD_WAITING_INPUT)
 
 
 class SeasonTests(unittest.TestCase):

@@ -19,7 +19,16 @@ from app.models.land_risk import (
     LandRiskSeasonSnapshot,
 )
 from app.models.tables import LandParcel
-from app.services.land_risk.constants import ALGORITHM_VERSION, CAP_BUNDLE
+from app.services.land_risk import copy as risk_copy
+from app.services.land_risk.constants import (
+    ACTION_COMPARE_PATCHES,
+    ACTION_NONE,
+    ALGORITHM_VERSION,
+    CAP_BUNDLE,
+    CARD_WAITING_INPUT,
+    RISK_PATCH_EXPANSION,
+    RISK_SEASON_STATUS,
+)
 
 
 def parse_time(value: str | datetime | None) -> datetime | None:
@@ -85,11 +94,79 @@ def persist_bundle(session: Session, result: dict[str, Any]) -> dict[str, Any]:
         return {"land_id": land_id, "events": [], "status": "duplicate"}
     _upsert_scenes(session, land_id, result)
     _upsert_seasons(session, result)
+    _retain_last_patch_replay(session, result)
     written = []
     for event_doc in result.get("events") or []:
         written.append(_upsert_event(session, event_doc, now))
     session.flush()
     return {"land_id": land_id, "events": written, "status": "published"}
+
+
+def _retain_last_patch_replay(session: Session, result: dict[str, Any]) -> None:
+    """重算缺少空间对照时，保留同一事件最近一次已发布的有效回放。"""
+    replay = result.get("patch_replay")
+    if replay is None or replay.get("replay_ok"):
+        return
+    events = {event["risk_type"]: event for event in result["events"]}
+    patch = events.get(RISK_PATCH_EXPANSION)
+    if patch is None:
+        return
+    current = session.scalar(
+        select(LandRiskRevision)
+        .join(LandRiskEvent, LandRiskEvent.current_revision_id == LandRiskRevision.id)
+        .where(
+            LandRiskEvent.land_id == patch["land_id"],
+            LandRiskEvent.season_id == patch["season_id"],
+            LandRiskEvent.risk_type == RISK_PATCH_EXPANSION,
+            LandRiskEvent.event_key == patch["event_key"],
+            LandRiskRevision.published.is_(True),
+            LandRiskRevision.as_of <= parse_time(result["as_of"]),
+        )
+    )
+    if current is None:
+        return
+    evidence = current.evidence or {}
+    previous = evidence.get("patch_replay") or {}
+    if not previous.get("replay_ok"):
+        return
+
+    # 回放日期、面积和几何仍来自同一版有效证据；新观测只改变等待状态。
+    retained = {
+        **previous,
+        "awaiting_update": True,
+        "card_status": CARD_WAITING_INPUT,
+        "pending_reason": replay.get("reason"),
+        "evidence_as_of": previous.get("evidence_as_of") or current.as_of.isoformat(),
+    }
+    replay_copy = risk_copy.patch_replay_copy(retained)
+    observed_at = current.observed_at.isoformat() if current.observed_at else None
+    patch["revision"].update(
+        judgment_status=current.judgment_status,
+        card_status=CARD_WAITING_INPUT,
+        summary_text=replay_copy["summary"],
+        action_kind=replay_copy["action_kind"],
+        action_label=replay_copy["action_label"],
+        observed_at=observed_at,
+        evidence={**evidence, "patch_replay": retained},
+    )
+    result["patch_replay"] = retained
+    headline = result["headline"]
+    if headline["action_kind"] == ACTION_NONE:
+        # 当前有独立动作时留给当前结论；上次回放仍可从历史打开。
+        headline.update(
+            summary=f"{headline['summary']}。{replay_copy['summary']}",
+            action_kind=ACTION_COMPARE_PATCHES,
+            action_label=replay_copy["action_label"],
+            observed_label=replay_copy["observed_label"],
+        )
+        revision = events[RISK_SEASON_STATUS]["revision"]
+        revision.update(
+            summary_text=headline["summary"],
+            action_kind=headline["action_kind"],
+            action_label=headline["action_label"],
+            observed_at=observed_at,
+        )
+        revision["evidence"].update(headline=headline, patch_replay=retained)
 
 
 def _upsert_job(session: Session, result: dict[str, Any], now: datetime) -> bool:

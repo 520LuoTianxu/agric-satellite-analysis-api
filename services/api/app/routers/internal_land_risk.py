@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from app.middleware.internal_auth import InternalAuth
+from app.core.config import settings
 from app.core.database_sync import SyncSession
 from app.core.logging import logger
 from app.services.land_risk.enqueue import evaluate_and_persist
@@ -34,6 +35,8 @@ async def evaluate_submitted(
     _: InternalAuth,
 ):
     """接收下载机或 API 在产品入库之后报送的结构化观测并落库。"""
+    if not settings.land_risk_eval_enabled:
+        raise HTTPException(503, "LAND_RISK_EVAL_DISABLED")
     if not body.land_id.strip():
         raise HTTPException(400, "缺少地块 ID")
 

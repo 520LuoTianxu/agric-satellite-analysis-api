@@ -4,14 +4,24 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.database import get_db
 from app.middleware.risk_auth import RiskContext, get_risk_context
 from app.services.land_risk.reads import risk_detail, risk_history, risk_summary
 
-router = APIRouter(tags=["land-risk"])
+
+async def require_land_risk_read_enabled() -> None:
+    """风险表由独立迁移创建，未开放时在查询前返回前端可识别的状态。"""
+    if not settings.land_risk_read_enabled:
+        raise HTTPException(503, "LAND_RISK_READ_DISABLED")
+
+
+router = APIRouter(
+    tags=["land-risk"], dependencies=[Depends(require_land_risk_read_enabled)]
+)
 Context = Annotated[RiskContext, Depends(get_risk_context)]
 Database = Annotated[AsyncSession, Depends(get_db)]
 

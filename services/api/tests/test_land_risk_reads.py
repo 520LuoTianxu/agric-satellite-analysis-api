@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
 
+from app.core.config import settings
+from app.core.database import get_db
+from app.middleware.internal_auth import require_internal_token
 from app.middleware.risk_auth import get_risk_context
+from app.routers.internal_land_risk import router as internal_land_risk_router
+from app.routers.land_risk import router as land_risk_router
 from app.services.land_risk.reads import authorized_land, risk_detail, risk_summary
 
 
@@ -18,6 +24,45 @@ class FakeDB:
 
     async def get(self, _model, key):
         return self.lands.get(str(key))
+
+
+class RolloutTests(unittest.TestCase):
+    def test_disabled_read_routes_do_not_open_database_before_migration(self):
+        app = FastAPI()
+        app.include_router(land_risk_router)
+
+        async def no_db():
+            raise AssertionError("closed feature must not open a database session")
+
+        app.dependency_overrides[get_db] = no_db
+        with (
+            patch.object(settings, "land_risk_read_enabled", False),
+            TestClient(app) as client,
+        ):
+            for path in (
+                "/lands/A/risk-summary",
+                "/lands/A/risk-history",
+                "/lands/A/risks/event",
+            ):
+                with self.subTest(path=path):
+                    reply = client.get(path, headers={"Hr-Base-Id": "38"})
+                    self.assertEqual(reply.status_code, 503)
+                    self.assertEqual(reply.json()["detail"], "LAND_RISK_READ_DISABLED")
+
+    def test_disabled_internal_evaluation_does_not_open_database(self):
+        app = FastAPI()
+        app.include_router(internal_land_risk_router)
+        app.dependency_overrides[require_internal_token] = lambda: None
+        with (
+            patch.object(settings, "land_risk_eval_enabled", False),
+            patch(
+                "app.routers.internal_land_risk.SyncSession", side_effect=AssertionError
+            ),
+            TestClient(app) as client,
+        ):
+            reply = client.post("/internal/land-risk/evaluate", json={"land_id": "A"})
+            self.assertEqual(reply.status_code, 503)
+            self.assertEqual(reply.json()["detail"], "LAND_RISK_EVAL_DISABLED")
 
 
 class RiskAuthTests(unittest.IsolatedAsyncioTestCase):

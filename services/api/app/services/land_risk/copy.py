@@ -82,6 +82,13 @@ def patch_replay_copy(result: dict) -> dict:
     earlier = result.get("earlier_date")
     later = result.get("later_date")
     window = f"{earlier} 与 {later}" if earlier and later else None
+    if result.get("awaiting_update"):
+        return {
+            "summary": "保留上次有效斑块回放，等待新的合格对照影像",
+            "observed_label": window,
+            "action_kind": ACTION_COMPARE_PATCHES,
+            "action_label": "查看上次两期位置",
+        }
     if not result.get("replay_ok"):
         return {
             "summary": "共同覆盖不足，还不能回放斑块是否扩张",
