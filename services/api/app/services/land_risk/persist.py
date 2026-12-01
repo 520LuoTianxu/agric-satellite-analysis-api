@@ -7,7 +7,6 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy import select
-from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from app.models.land_risk import (
@@ -76,6 +75,79 @@ def append_revision(
     return new_row, frozen + [new_row]
 
 
+
+def _insert(model, session: Session):
+    """按方言选择 upsert，测试库可用 SQLite，生产仍走 PostgreSQL。"""
+    dialect = session.get_bind().dialect.name
+    if dialect == "sqlite":
+        from sqlalchemy.dialects.sqlite import insert as dialect_insert
+    else:
+        from sqlalchemy.dialects.postgresql import insert as dialect_insert
+    return dialect_insert(model)
+
+
+def _on_conflict_do_nothing(stmt, session: Session, *, constraint: str, index_elements: list[str]):
+    if session.get_bind().dialect.name == "sqlite":
+        return stmt.on_conflict_do_nothing(index_elements=index_elements)
+    return stmt.on_conflict_do_nothing(constraint=constraint)
+
+
+def _on_conflict_do_update(
+    stmt, session: Session, *, constraint: str, index_elements: list[str], set_: dict
+):
+    if session.get_bind().dialect.name == "sqlite":
+        return stmt.on_conflict_do_update(index_elements=index_elements, set_=set_)
+    return stmt.on_conflict_do_update(constraint=constraint, set_=set_)
+
+
+def _result_has_observation_evidence(result: dict[str, Any]) -> bool:
+    if result.get("observed_at") or result.get("evidence_scenes"):
+        return True
+    for event in result.get("events") or []:
+        revision = event.get("revision") or {}
+        if revision.get("observed_at"):
+            return True
+        evidence = revision.get("evidence") or {}
+        if evidence.get("scenes"):
+            return True
+    return False
+
+
+def _season_has_observation_evidence(
+    session: Session, land_id: str, season_id: str
+) -> bool:
+    rows = session.scalars(
+        select(LandRiskRevision)
+        .join(LandRiskEvent, LandRiskEvent.current_revision_id == LandRiskRevision.id)
+        .where(
+            LandRiskEvent.land_id == land_id,
+            LandRiskEvent.season_id == season_id,
+            LandRiskRevision.published.is_(True),
+        )
+    ).all()
+    for revision in rows:
+        if revision.observed_at:
+            return True
+        evidence = revision.evidence or {}
+        if evidence.get("scenes"):
+            return True
+    return False
+
+
+def _should_keep_existing_section(session: Session, result: dict[str, Any]) -> bool:
+    """空包或没有观测证据的评估，不得覆盖已有观测的已发布截面。"""
+    if _result_has_observation_evidence(result):
+        return False
+    season_id = result.get("season_id") or "unknown"
+    return _season_has_observation_evidence(session, result["land_id"], season_id)
+
+
+def _aware(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
 def persist_bundle(session: Session, result: dict[str, Any]) -> dict[str, Any]:
     """幂等写入评估结果。同一事件只追加修订。"""
     land_id = result["land_id"]
@@ -90,6 +162,8 @@ def persist_bundle(session: Session, result: dict[str, Any]) -> dict[str, Any]:
         is None
     ):
         raise ValueError("地块不存在")
+    if _should_keep_existing_section(session, result):
+        return {"land_id": land_id, "events": [], "status": "kept_existing"}
     if not _upsert_job(session, result, now):
         return {"land_id": land_id, "events": [], "status": "duplicate"}
     _upsert_scenes(session, land_id, result)
@@ -181,6 +255,7 @@ def _upsert_job(session: Session, result: dict[str, Any], now: datetime) -> bool
     )
     if row is None:
         row = LandRiskJob(
+            id=uuid4(),
             land_id=result["land_id"],
             season_id=result.get("season_id"),
             capability=CAP_BUNDLE,
@@ -248,14 +323,15 @@ def _upsert_seasons(session: Session, result: dict[str, Any]) -> None:
         )
     ).all()
     latest_cutoff = max((row.as_of for row in existing), default=None)
-    is_current = latest_cutoff is None or as_of >= latest_cutoff
+    is_current = latest_cutoff is None or _aware(as_of) >= _aware(latest_cutoff)
     if is_current:
         for row in existing:
             row.is_current = False
         session.flush()
 
     for item in windows:
-        stmt = insert(LandRiskSeasonSnapshot).values(
+        stmt = _insert(LandRiskSeasonSnapshot, session).values(
+            id=uuid4(),
             land_id=land_id,
             season_id=item["season_id"],
             crop_label=item.get("crop_label"),
@@ -273,8 +349,11 @@ def _upsert_seasons(session: Session, result: dict[str, Any]) -> None:
         )
         # 相同截止点的迟到资料可刷新作季快照，事件的发布审计仍由独立修订保存。
         session.execute(
-            stmt.on_conflict_do_update(
+            _on_conflict_do_update(
+                stmt,
+                session,
                 constraint="land_risk_season_current_uniq",
+                index_elements=["land_id", "season_id", "algorithm_version", "as_of"],
                 set_={
                     name: getattr(stmt.excluded, name)
                     for name in (
@@ -375,7 +454,7 @@ def _upsert_event(session: Session, event_doc: dict[str, Any], now: datetime) ->
     session.add(revision)
     session.flush()
     # 旧截面的回放可以写审计，页面指针只能指向同截面或更新的版本。
-    if current is None or revision.as_of >= current.as_of:
+    if current is None or _aware(revision.as_of) >= _aware(current.as_of):
         row.current_revision_id = revision.id
         row.lifecycle = event_doc["lifecycle"]
         row.updated_at = now
@@ -407,16 +486,25 @@ def register_input(
     payload: dict[str, Any],
 ) -> None:
     session.execute(
-        insert(LandRiskInput)
-        .values(
-            land_id=land_id,
-            source_type=source_type,
-            source_id=source_id,
-            source_version=source_version,
-            input_signature=input_signature,
-            observed_at=observed_at,
-            available_at=available_at,
-            payload=payload,
+        _on_conflict_do_nothing(
+            _insert(LandRiskInput, session).values(
+                id=uuid4(),
+                land_id=land_id,
+                source_type=source_type,
+                source_id=source_id,
+                source_version=source_version,
+                input_signature=input_signature,
+                observed_at=observed_at,
+                available_at=available_at,
+                payload=payload,
+            ),
+            session,
+            constraint="land_risk_inputs_uniq",
+            index_elements=[
+                "land_id",
+                "source_type",
+                "source_id",
+                "source_version",
+            ],
         )
-        .on_conflict_do_nothing(constraint="land_risk_inputs_uniq")
     )

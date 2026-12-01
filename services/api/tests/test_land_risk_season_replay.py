@@ -121,7 +121,7 @@ class ReplaySkipTests(unittest.TestCase):
                 "unknown", date(2026, 5, 12), date(2026, 12, 1), "hash-unknown"
             )
         }
-        needed = targets_needing_eval(targets, stamps, published)
+        needed = targets_needing_eval(targets, stamps, published, {"unknown"})
         self.assertEqual([item.season_id for item in needed], ["optical:2023-02-16"])
 
     def test_same_hash_published_season_is_skipped(self):
@@ -142,6 +142,7 @@ class ReplaySkipTests(unittest.TestCase):
             [target],
             {(target.season_id, target.start, target.as_of_date): stamp},
             published,
+            {target.season_id},
         )
         self.assertEqual(needed, [])
 
@@ -162,6 +163,29 @@ class ReplaySkipTests(unittest.TestCase):
             [target],
             {(target.season_id, target.start, target.as_of_date): "new"},
             published,
+            {target.season_id},
+        )
+        self.assertEqual(needed, [target])
+
+    def test_stamp_without_published_events_still_needs_eval(self):
+        target = ReplayTarget(
+            "optical:2023-02-16",
+            date(2023, 2, 16),
+            date(2023, 6, 1),
+            date(2023, 6, 1),
+            "ended",
+        )
+        stamp = "same-hash"
+        published = {
+            season_stamp_signature(
+                target.season_id, target.start, target.as_of_date, stamp
+            )
+        }
+        needed = targets_needing_eval(
+            [target],
+            {(target.season_id, target.start, target.as_of_date): stamp},
+            published,
+            set(),
         )
         self.assertEqual(needed, [target])
 
@@ -305,7 +329,13 @@ def _read_summary(results: list[dict], season_id: str) -> dict:
     }
 
 
-def _run_replay(windows: list[dict], today: date, *, published_signatures=None):
+def _run_replay(
+    windows: list[dict],
+    today: date,
+    *,
+    published_signatures=None,
+    seasons_with_events=None,
+):
     now = datetime(today.year, today.month, today.day, 16, 28, 27, tzinfo=SHANGHAI)
     land = SimpleNamespace(land_id="33118", deleted_at=None)
     captured: list[dict] = []
@@ -324,9 +354,10 @@ def _run_replay(windows: list[dict], today: date, *, published_signatures=None):
         return evaluate_bundle(bundle)
 
     already = set(published_signatures or [])
+    ready = set(seasons_with_events or [])
 
-    def already_published(_session, _land_id, signature):
-        return signature in already
+    def already_ready(_session, _land_id, season_id, signature):
+        return signature in already and season_id in ready
 
     with (
         patch(
@@ -350,8 +381,8 @@ def _run_replay(windows: list[dict], today: date, *, published_signatures=None):
             return_value="stamp",
         ),
         patch(
-            "app.services.land_risk.season_replay.season_stamp_published",
-            side_effect=already_published,
+            "app.services.land_risk.season_replay.target_already_published",
+            side_effect=already_ready,
         ),
         patch("app.services.land_risk.season_replay.register_season_stamp"),
     ):
@@ -446,7 +477,10 @@ class ReplayPublishSeasonIdTests(unittest.TestCase):
             "stamp",
         )
         report, captured, calls = _run_replay(
-            _window_docs(), today, published_signatures={skip}
+            _window_docs(),
+            today,
+            published_signatures={skip},
+            seasons_with_events={"optical:2023-02-16"},
         )
         self.assertIn("optical:2023-02-16", report["skipped"])
         self.assertFalse(

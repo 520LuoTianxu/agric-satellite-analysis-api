@@ -36,7 +36,10 @@ class LandRiskInput(Base):
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), primary_key=True, server_default=text("uuid_generate_v4()")
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("uuid_generate_v4()"),
     )
     land_id: Mapped[str] = mapped_column(
         String(64), ForeignKey("land_parcels.land_id"), nullable=False
@@ -66,7 +69,10 @@ class LandRiskJob(Base):
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), primary_key=True, server_default=text("uuid_generate_v4()")
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("uuid_generate_v4()"),
     )
     land_id: Mapped[str] = mapped_column(
         String(64), ForeignKey("land_parcels.land_id"), nullable=False
@@ -90,9 +96,21 @@ class LandRiskJob(Base):
 
 class LandRiskSeasonSnapshot(Base):
     __tablename__ = "land_risk_season_snapshots"
+    __table_args__ = (
+        UniqueConstraint(
+            "land_id",
+            "season_id",
+            "algorithm_version",
+            "as_of",
+            name="land_risk_season_current_uniq",
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), primary_key=True, server_default=text("uuid_generate_v4()")
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("uuid_generate_v4()"),
     )
     land_id: Mapped[str] = mapped_column(
         String(64), ForeignKey("land_parcels.land_id"), nullable=False
@@ -126,7 +144,10 @@ class LandRiskEvent(Base):
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), primary_key=True, server_default=text("uuid_generate_v4()")
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("uuid_generate_v4()"),
     )
     land_id: Mapped[str] = mapped_column(
         String(64), ForeignKey("land_parcels.land_id"), nullable=False, index=True
@@ -153,7 +174,10 @@ class LandRiskRevision(Base):
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), primary_key=True, server_default=text("uuid_generate_v4()")
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("uuid_generate_v4()"),
     )
     event_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -194,7 +218,10 @@ class LandRiskEvidenceScene(Base):
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), primary_key=True, server_default=text("uuid_generate_v4()")
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("uuid_generate_v4()"),
     )
     land_id: Mapped[str] = mapped_column(
         String(64), ForeignKey("land_parcels.land_id"), nullable=False

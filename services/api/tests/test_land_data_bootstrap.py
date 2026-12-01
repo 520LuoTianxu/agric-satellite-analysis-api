@@ -337,8 +337,39 @@ class RouterTests(unittest.TestCase):
                     },
                 )
                 self.assertEqual(response.status_code, status)
-        publish.assert_called_once()
-        self.assertEqual(publish.call_args.kwargs["observation_start"], FIRST)
+        # 仅有 as_of 时仍要校验补数窗，但不得用空包评估当前截面。
+        publish.assert_not_called()
+
+        with (
+            patch.object(settings, "land_risk_eval_enabled", False),
+            patch(
+                "app.routers.internal_land_risk.manual_risk_windows",
+                return_value={(FIRST, FIRST)},
+            ),
+            patch(
+                "app.routers.internal_land_risk.SyncSession", return_value=MagicMock()
+            ),
+            patch(
+                "app.routers.internal_land_risk.evaluate_and_persist",
+                return_value={"events": []},
+            ) as publish_obs,
+            TestClient(app) as client,
+        ):
+            response = client.post(
+                "/internal/land-risk/evaluate",
+                json={
+                    "land_id": "fixture",
+                    "payload": {
+                        "as_of": "2024-03-01",
+                        "observations": [
+                            {"date": "2024-03-01", "median": 0.5, "qualified": True}
+                        ],
+                    },
+                },
+            )
+            self.assertEqual(response.status_code, 200)
+        publish_obs.assert_called_once()
+        self.assertEqual(publish_obs.call_args.kwargs["observation_start"], FIRST)
 
     def test_receipt_only_queues_windows_with_new_products(self):
         other = date(2024, 7, 1)
