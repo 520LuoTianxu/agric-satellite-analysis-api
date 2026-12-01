@@ -52,6 +52,7 @@ def _looks_like_overwinter(window: OpticalWindow) -> bool:
     return crosses_year and autumn and early_summer_end
 
 
+
 def _merge_overwinter(windows: list[OpticalWindow]) -> list[OpticalWindow]:
     """避免 #111 把秋峰—越冬谷—春峰切成两段或丢掉秋峰。"""
     if len(windows) < 2:
@@ -177,17 +178,20 @@ def attribute_seasons(
         merged = _merge_overwinter(optical_windows)
         for win in merged:
             overwinter = _looks_like_overwinter(win)
+            # 单年光学边界可以区分作季，不能凭月份识别冬小麦、玉米或花生。
             windows.append(
                 SeasonWindow(
                     season_id=_season_id("optical", win.start, None),
                     start=win.start,
                     end=win.end,
-                    crop_label="越冬作物" if overwinter else None,
+                    crop_label=None,
                     crop_confirmed=False,
                     attribution_source=ATTR_OPTICAL,
                     confidence="low",
                     note="optical_unconfirmed",
-                    extras={"overwinter_unsplit": overwinter},
+                    extras={
+                        "overwinter_unsplit": overwinter,
+                    },
                 )
             )
         source = ATTR_OPTICAL

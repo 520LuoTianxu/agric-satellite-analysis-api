@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, replace
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from hashlib import sha256
 import json
 from typing import Any
@@ -21,24 +21,43 @@ from app.services.land_risk.constants import (
     CARD_WAITING_INPUT,
     JUDGMENT_NONE,
     LIFECYCLE_OPEN,
+    RISK_CANOPY_MOISTURE,
     RISK_DUAL_SEASON,
+    RISK_EMERGENCE_GAP,
+    RISK_GREENUP,
     RISK_GROWTH_LAG,
+    RISK_LODGING,
     RISK_PATCH_EXPANSION,
+    RISK_PONDING,
     RISK_SEASON_STATUS,
+    RISK_STABLE_LOW,
 )
+from app.services.land_risk.crop_context import build_crop_context
+from app.services.land_risk.emergence import assess_emergence
+from app.services.land_risk.fingerprint import assess_fingerprint
+from app.services.land_risk.greenup import assess_greenup
 from app.services.land_risk.growth_lag import (
     assess_growth_lag,
     usable_growth_observation,
 )
+from app.services.land_risk.lodging import assess_lodging
+from app.services.land_risk.moisture import assess_moisture
 from app.services.land_risk.patch_replay import assess_patch_replay
+from app.services.land_risk.ponding import assess_ponding
 from app.services.land_risk.quality import assess_scene, coverage_status
 from app.services.land_risk.seasons import attribute_seasons, current_season
 from app.services.land_risk.types import (
+    EmergenceInput,
     FieldObservation,
+    FingerprintInput,
+    GreenupInput,
+    MoistureInput,
     OpticalWindow,
     PlantingRecord,
+    PondingInput,
     QualityInput,
     RainWindow,
+    WindEventInput,
 )
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -68,6 +87,13 @@ class BundleInput:
     common_coverage_fraction: float | None = None
     season_id: str | None = None
     input_version: str = "1"
+    greenup: GreenupInput | None = None
+    emergence: EmergenceInput | None = None
+    fingerprint: FingerprintInput | None = None
+    ponding: PondingInput | None = None
+    ponding_events: list[PondingInput] = field(default_factory=list)
+    moisture: MoistureInput | None = None
+    wind_events: list[WindEventInput] = field(default_factory=list)
 
 
 def _input_signature(payload: BundleInput) -> str:
@@ -273,8 +299,95 @@ def evaluate_bundle(payload: BundleInput) -> dict[str, Any]:
             win for win in payload.optical_windows if win.end <= as_of_date
         ],
     )
+
+    # 二期观测也必须属于所选作季，并且在历史截面已入库；雨前、风前基线由各规则核对。
+    phase2_moments: dict[int, tuple[datetime | None, datetime]] = {}
+
+    def with_moment(result, item, date_key="date"):
+        evidence_date = result.get(date_key)
+        observed = (
+            datetime.combine(date.fromisoformat(evidence_date), time.min, SHANGHAI)
+            if evidence_date else None
+        )
+        phase2_moments[id(result)] = (observed, _utc(item.available_at) if item.available_at else as_of)
+        return result
+
+    plan_docs = [
+        {
+            "crop": rec.crop,
+            "crop_label": rec.crop,
+            "sow_date": rec.sow_date.isoformat() if rec.sow_date else None,
+            "harvest_date": rec.harvest_date.isoformat() if rec.harvest_date else None,
+            "season_id": rec.season_id,
+            "source": rec.source,
+        }
+        for rec in payload.plans
+    ]
+    crop_bundle = build_crop_context(
+        season=season, attribution=attribution, plans=plan_docs, as_of=as_of_date
+    )
+    crop_context = crop_bundle["crop"]
+    phenology = crop_bundle["phenology"]
+
+    greenup = None
+    item = payload.greenup
+    if (item and season and crop_context.get("crop_family") == "winter_wheat"
+            and (not item.season_id or item.season_id == season_id)
+            and _available(item.available_at, as_of)):
+        if item.midpoint_date and not start <= item.midpoint_date <= cutoff:
+            item = replace(item, midpoint_date=None)
+        item = replace(
+            item,
+            zone_midpoints=tuple(z for z in item.zone_midpoints if
+                                 z.midpoint_date and start <= z.midpoint_date <= cutoff),
+            winter_platform_date=item.winter_platform_date
+            if item.winter_platform_date and start <= item.winter_platform_date <= cutoff else None,
+        )
+        greenup = with_moment(assess_greenup(item), item, "midpoint_date")
+    emergence = None
+    item = payload.emergence
+    if (item and season and _available(item.available_at, as_of)
+            and (item.sow_date is None or start <= item.sow_date <= cutoff)
+            and (item.date is None or start <= item.date <= cutoff)):
+        emergence = with_moment(assess_emergence(item), item)
+    fingerprint = None
+    item = payload.fingerprint
+    if item and _available(item.available_at, as_of):
+        fingerprint = with_moment(assess_fingerprint(item), item)
+    ponding_inputs = list(payload.ponding_events or [])
+    if payload.ponding is not None:
+        ponding_inputs = [payload.ponding] + [
+            item for item in ponding_inputs if item is not payload.ponding
+        ]
+    ponding_results = [
+        with_moment(assess_ponding(item, as_of=cutoff), item)
+        for item in ponding_inputs
+        if start <= item.rain_start <= item.rain_end <= cutoff
+        and _available(item.available_at, as_of)
+    ]
+    ponding = _pick_weather_result(ponding_results)
+    moisture = None
+    item = payload.moisture
+    if item and season and start <= item.date <= cutoff and _available(item.available_at, as_of):
+        moisture = with_moment(assess_moisture(item), item)
+    lodging_results = [
+        with_moment(assess_lodging(item, as_of=cutoff), item)
+        for item in payload.wind_events
+        if season and start <= item.wind_date <= cutoff and _available(item.available_at, as_of)
+    ]
+    lodging = _pick_weather_result(lodging_results)
+
+
     headline = risk_copy.compose_headline(
-        coverage=coverage, lag=lag, replay=replay, season=attribution
+        coverage=coverage,
+        lag=lag,
+        replay=replay,
+        season=attribution,
+        emergence=emergence,
+        ponding=ponding,
+        moisture=moisture,
+        lodging=lodging,
+        greenup=greenup,
     )
 
     events = _events_from_results(
@@ -293,16 +406,38 @@ def evaluate_bundle(payload: BundleInput) -> dict[str, Any]:
         replay_observed=replay_observed,
         evaluated_at=evaluated_at,
         input_version=payload.input_version,
+        greenup=greenup,
+        emergence=emergence,
+        fingerprint=fingerprint,
+        ponding_results=ponding_results,
+        moisture=moisture,
+        lodging_results=lodging_results,
+        crop_context=crop_context,
+        phenology=phenology,
+        phase2_moments=phase2_moments,
     )
     return {
         "land_id": payload.land_id,
         "season_id": season_id,
         "season": season,
         "attribution": attribution,
+        "crop_context": crop_context,
+        "phenology": phenology,
         "headline": headline,
         "coverage": coverage,
         "growth_lag": lag,
         "patch_replay": replay,
+        "greenup": greenup,
+        "emergence": emergence,
+        "fingerprint": fingerprint,
+        "ponding": ponding,
+        "ponding_events": ponding_results,
+        "moisture": moisture,
+        "lodging": lodging,
+        "lodging_events": lodging_results,
+        "layers": {
+            "stable_low_zone": fingerprint if fingerprint and fingerprint.get("layer_available") else None
+        },
         "evidence_scenes": scenes,
         "events": events,
         "algorithm_version": ALGORITHM_VERSION,
@@ -326,6 +461,20 @@ def _observed_time(obs: FieldObservation | None) -> datetime | None:
         if obs.observed_at
         else datetime(obs.date.year, obs.date.month, obs.date.day, tzinfo=SHANGHAI)
     )
+
+
+def _pick_weather_result(results: list[dict]) -> dict | None:
+    if not results:
+        return None
+    order = {
+        "observed_anomaly": 0,
+        "recovered": 1,
+        "insufficient_data": 2,
+        "waiting_input": 3,
+        "no_new_risk": 4,
+    }
+    # 同类并发天气事件中，已有合格证据的结果优先显示。
+    return min(results, key=lambda item: (order[item["card_status"]], not item["alert_eligible"]))
 
 
 def _event(
@@ -394,6 +543,15 @@ def _events_from_results(
     replay_observed: datetime | None,
     evaluated_at: datetime,
     input_version: str,
+    greenup: dict | None = None,
+    emergence: dict | None = None,
+    fingerprint: dict | None = None,
+    ponding_results: list[dict] | None = None,
+    moisture: dict | None = None,
+    lodging_results: list[dict] | None = None,
+    crop_context: dict | None = None,
+    phenology: dict | None = None,
+    phase2_moments: dict[int, tuple[datetime | None, datetime]],
 ) -> list[dict[str, Any]]:
     events: list[dict[str, Any]] = []
     lag_copy = risk_copy.growth_lag_copy(lag)
@@ -422,6 +580,9 @@ def _events_from_results(
                 "scenes": [
                     scene for scene in scenes if scene["source_id"] in lag_sources
                 ],
+                "alert_eligible": bool(
+                    lag.get("card_status") == "observed_anomaly" and lag.get("confirmed")
+                ),
             },
         )
     )
@@ -448,6 +609,7 @@ def _events_from_results(
                 "scenes": [
                     scene for scene in scenes if scene["source_id"] in replay_sources
                 ],
+                "alert_eligible": bool(replay.get("expanding") and not replay.get("stable")),
             },
         )
     )
@@ -472,6 +634,20 @@ def _events_from_results(
             evidence={"attribution": attribution, "current": season},
         )
     )
+    context_ev = {"crop_context": crop_context, "phenology": phenology}
+    headline_type = headline.get("headline_risk_type")
+    headline_result = {
+        RISK_EMERGENCE_GAP: ("emergence", emergence),
+        RISK_PONDING: ("ponding", _pick_weather_result(ponding_results or [])),
+        RISK_CANOPY_MOISTURE: ("moisture", moisture),
+        RISK_LODGING: ("lodging", _pick_weather_result(lodging_results or [])),
+    }.get(headline_type)
+    headline_moment = (
+        phase2_moments[id(headline_result[1])] if headline_result else (
+            replay_observed if headline["action_kind"] == "compare_patches" else lag_observed,
+            available_at,
+        )
+    )
     # 首屏使用发布时已经决策的状态，覆盖恢复也要发布修订以结束旧的等待状态。
     events.append(
         _event(
@@ -480,26 +656,180 @@ def _events_from_results(
             risk_type=RISK_SEASON_STATUS,
             event_key="coverage",
             lifecycle=LIFECYCLE_OPEN,
-            judgment_status=lag.get("judgment_status") or JUDGMENT_NONE,
+            judgment_status=(headline_result[1] if headline_result else lag).get("judgment_status") or JUDGMENT_NONE,
             card_status=headline["card_status"],
             summary=headline["summary"],
             action_kind=headline["action_kind"],
             action_label=headline.get("action_label"),
-            observed_at=replay_observed
-            if headline["action_kind"] == "compare_patches"
-            else lag_observed,
-            available_at=available_at,
+            observed_at=headline_moment[0],
+            available_at=headline_moment[1],
             evaluated_at=evaluated_at,
             as_of=as_of,
             input_version=input_version,
             evidence={
                 "coverage": coverage,
                 "headline": headline,
+                **context_ev,
+                "headline_risk_type": headline_type,
+                **({headline_result[0]: headline_result[1]} if headline_result else {}),
                 "growth_lag": lag,
                 "patch_replay": replay,
                 "attribution": attribution,
                 "scenes": scenes,
             },
+        )
+    )
+    if greenup is not None:
+        gcopy = risk_copy.greenup_copy(greenup)
+        events.append(
+            _event(
+                land_id=land_id,
+                season_id=season_id,
+                risk_type=RISK_GREENUP,
+                event_key="greenup",
+                lifecycle=greenup.get("lifecycle") or LIFECYCLE_OPEN,
+                judgment_status=greenup.get("judgment_status") or JUDGMENT_NONE,
+                card_status=greenup["card_status"],
+                summary=gcopy["summary"],
+                action_kind=gcopy["action_kind"],
+                action_label=gcopy["action_label"],
+                observed_at=phase2_moments[id(greenup)][0],
+                available_at=phase2_moments[id(greenup)][1],
+                evaluated_at=evaluated_at,
+                as_of=as_of,
+                input_version=input_version,
+                evidence={**context_ev, "greenup": greenup, "alert_eligible": False},
+            )
+        )
+    if emergence is not None:
+        ecopy = risk_copy.emergence_copy(emergence)
+        events.append(
+            _event(
+                land_id=land_id,
+                season_id=season_id,
+                risk_type=RISK_EMERGENCE_GAP,
+                event_key="emergence",
+                lifecycle=emergence.get("lifecycle") or LIFECYCLE_OPEN,
+                judgment_status=emergence.get("judgment_status") or JUDGMENT_NONE,
+                card_status=emergence["card_status"],
+                summary=ecopy["summary"],
+                action_kind=ecopy["action_kind"],
+                action_label=ecopy["action_label"],
+                observed_at=phase2_moments[id(emergence)][0],
+                available_at=phase2_moments[id(emergence)][1],
+                evaluated_at=evaluated_at,
+                as_of=as_of,
+                input_version=input_version,
+                evidence={
+                    **context_ev,
+                    "emergence": emergence,
+                    "alert_eligible": bool(emergence.get("alert_eligible")),
+                },
+            )
+        )
+    if fingerprint is not None:
+        fcopy = risk_copy.fingerprint_copy(fingerprint)
+        events.append(
+            _event(
+                land_id=land_id,
+                season_id=season_id,
+                risk_type=RISK_STABLE_LOW,
+                event_key="fingerprint",
+                lifecycle=LIFECYCLE_OPEN,
+                judgment_status=JUDGMENT_NONE,
+                card_status=fingerprint["card_status"],
+                summary=fcopy["summary"],
+                action_kind=fcopy["action_kind"],
+                action_label=fcopy["action_label"],
+                observed_at=phase2_moments[id(fingerprint)][0],
+                available_at=phase2_moments[id(fingerprint)][1],
+                evaluated_at=evaluated_at,
+                as_of=as_of,
+                input_version=input_version,
+                evidence={
+                    **context_ev,
+                    "fingerprint": fingerprint,
+                    "alert_eligible": False,
+                },
+            )
+        )
+    for ponding in ponding_results or []:
+        pcopy = risk_copy.ponding_copy(ponding)
+        events.append(
+            _event(
+                land_id=land_id,
+                season_id=season_id,
+                risk_type=RISK_PONDING,
+                event_key=ponding.get("event_key") or "rain",
+                lifecycle=ponding.get("lifecycle") or LIFECYCLE_OPEN,
+                judgment_status=ponding.get("judgment_status") or JUDGMENT_NONE,
+                card_status=ponding["card_status"],
+                summary=pcopy["summary"],
+                action_kind=pcopy["action_kind"],
+                action_label=pcopy["action_label"],
+                observed_at=phase2_moments[id(ponding)][0],
+                available_at=phase2_moments[id(ponding)][1],
+                evaluated_at=evaluated_at,
+                as_of=as_of,
+                input_version=input_version,
+                evidence={
+                    **context_ev,
+                    "ponding": ponding,
+                    "recovery": ponding.get("recovery"),
+                    "alert_eligible": bool(ponding.get("alert_eligible")),
+                },
+            )
+        )
+    if moisture is not None:
+        mcopy = risk_copy.moisture_copy(moisture)
+        events.append(
+            _event(
+                land_id=land_id,
+                season_id=season_id,
+                risk_type=RISK_CANOPY_MOISTURE,
+                event_key="canopy",
+                lifecycle=moisture.get("lifecycle") or LIFECYCLE_OPEN,
+                judgment_status=moisture.get("judgment_status") or JUDGMENT_NONE,
+                card_status=moisture["card_status"],
+                summary=mcopy["summary"],
+                action_kind=mcopy["action_kind"],
+                action_label=mcopy["action_label"],
+                observed_at=phase2_moments[id(moisture)][0],
+                available_at=phase2_moments[id(moisture)][1],
+                evaluated_at=evaluated_at,
+                as_of=as_of,
+                input_version=input_version,
+                evidence={
+                    **context_ev,
+                    "moisture": moisture,
+                    "alert_eligible": bool(moisture.get("alert_eligible")),
+                },
+            )
+        )
+    for lodging in lodging_results or []:
+        lcopy = risk_copy.lodging_copy(lodging)
+        events.append(
+            _event(
+                land_id=land_id,
+                season_id=season_id,
+                risk_type=RISK_LODGING,
+                event_key=lodging.get("event_key") or "wind",
+                lifecycle=lodging.get("lifecycle") or LIFECYCLE_OPEN,
+                judgment_status=lodging.get("judgment_status") or JUDGMENT_NONE,
+                card_status=lodging["card_status"],
+                summary=lcopy["summary"],
+                action_kind=lcopy["action_kind"],
+                action_label=lcopy["action_label"],
+                observed_at=phase2_moments[id(lodging)][0],
+                available_at=phase2_moments[id(lodging)][1],
+                evaluated_at=evaluated_at,
+                as_of=as_of,
+                input_version=input_version,
+                evidence={
+                    **context_ev,
+                    "lodging": lodging,
+                    "alert_eligible": bool(lodging.get("alert_eligible")),
+                },
         )
     )
     return events

@@ -16,11 +16,18 @@ from app.services.land_risk.constants import (
 from app.services.land_risk.evaluate import BundleInput, evaluate_bundle
 from app.services.land_risk.persist import persist_bundle, register_input
 from app.services.land_risk.types import (
+    EmergenceInput,
     FieldObservation,
+    FingerprintInput,
+    GreenupInput,
+    MoistureInput,
     OpticalWindow,
     PlantingRecord,
+    PondingInput,
     QualityInput,
     RainWindow,
+    WindEventInput,
+    ZoneMidpoint,
 )
 
 
@@ -144,6 +151,160 @@ def parse_bundle_payload(land_id: str, body: dict[str, Any]) -> BundleInput:
         common_coverage_fraction=_float(body.get("common_coverage_fraction")),
         season_id=str(body["season_id"]) if body.get("season_id") else None,
         input_version=str(body.get("input_version") or "1"),
+        greenup=_parse_greenup(body.get("greenup")),
+        emergence=_parse_emergence(body.get("emergence")),
+        fingerprint=_parse_fingerprint(body.get("fingerprint")),
+        ponding=_parse_ponding(body.get("ponding")),
+        ponding_events=[
+            item
+            for item in (_parse_ponding(raw) for raw in body.get("ponding_events") or [])
+            if item is not None
+        ],
+        moisture=_parse_moisture(body.get("moisture")),
+        wind_events=[
+            item
+            for item in (_parse_wind(raw) for raw in body.get("wind_events") or [])
+            if item is not None
+        ],
+    )
+
+
+
+def _parse_greenup(raw: dict[str, Any] | None) -> GreenupInput | None:
+    if not isinstance(raw, dict):
+        return None
+    zones = []
+    for item in raw.get("zone_midpoints") or []:
+        zones.append(
+            ZoneMidpoint(
+                zone=str(item.get("zone") or "zone"),
+                midpoint_date=_day(item.get("midpoint_date") or item.get("date")),
+                delta_days=_int(item.get("delta_days")),
+            )
+        )
+    return GreenupInput(
+        available_at=_dt(raw.get("available_at")),
+        midpoint_date=_day(raw.get("midpoint_date") or raw.get("date")),
+        midpoint_uncertainty_days=_float(raw.get("midpoint_uncertainty_days")),
+        winter_platform_date=_day(raw.get("winter_platform_date")),
+        winter_platform_value=_float(raw.get("winter_platform_value")),
+        spring_obs_count=_int(raw.get("spring_obs_count")) or 0,
+        zone_midpoints=tuple(zones),
+        ring_used_for_timing=bool(raw.get("ring_used_for_timing")),
+        crop_label=raw.get("crop_label"),
+        season_id=str(raw["season_id"]) if raw.get("season_id") else None,
+    )
+
+
+def _parse_emergence(raw: dict[str, Any] | None) -> EmergenceInput | None:
+    if not isinstance(raw, dict):
+        return None
+    return EmergenceInput(
+        available_at=_dt(raw.get("available_at")),
+        sow_date=_day(raw.get("sow_date") or raw.get("sowing_date")),
+        window_start=_day(raw.get("window_start")),
+        window_end=_day(raw.get("window_end")),
+        window_estimated=bool(raw.get("window_estimated")),
+        field_greened=bool(raw.get("field_greened")),
+        field_median=_float(raw.get("field_median")),
+        index_name=str(raw.get("index_name") or "savi"),
+        patch_area_ha=_float(raw.get("patch_area_ha")),
+        patch_geojson=raw.get("patch_geojson") if isinstance(raw.get("patch_geojson"), dict) else None,
+        patch_label=raw.get("patch_label"),
+        persistent=bool(raw.get("persistent")),
+        obs_count=_int(raw.get("obs_count")) or 0,
+        date=_day(raw.get("date")),
+    )
+
+
+def _parse_fingerprint(raw: dict[str, Any] | None) -> FingerprintInput | None:
+    if not isinstance(raw, dict):
+        return None
+    season_ids = tuple(str(item) for item in (raw.get("season_ids") or []) if item)
+    return FingerprintInput(
+        available_at=_dt(raw.get("available_at")),
+        comparable_seasons=_int(raw.get("comparable_seasons")) or 0,
+        ratio_threshold=_float(raw.get("ratio_threshold")) or 0.75,
+        core_area_ha=_float(raw.get("core_area_ha")),
+        core_fraction=_float(raw.get("core_fraction")),
+        geojson=raw.get("geojson") if isinstance(raw.get("geojson"), dict) else None,
+        season_kind=raw.get("season_kind"),
+        season_ids=season_ids,
+    )
+
+
+def _parse_ponding(raw: dict[str, Any] | None) -> PondingInput | None:
+    if not isinstance(raw, dict):
+        return None
+    start = _day(raw.get("rain_start") or raw.get("start") or raw.get("start_date"))
+    end = _day(raw.get("rain_end") or raw.get("end") or raw.get("end_date") or start)
+    if start is None or end is None:
+        return None
+    return PondingInput(
+        available_at=_dt(raw.get("available_at")),
+        rain_start=start,
+        rain_end=end,
+        amount_mm=_float(raw.get("amount_mm")),
+        peak_mm=_float(raw.get("peak_mm")),
+        days_since_rain=_int(raw.get("days_since_rain")),
+        has_qualified_optical_within_7d=raw.get("has_qualified_optical_within_7d"),
+        optical_date=_day(raw.get("optical_date")),
+        mndwi_median=_float(raw.get("mndwi_median")),
+        mndwi_water_fraction=_float(raw.get("mndwi_water_fraction")),
+        s1_pre_date=_day(raw.get("s1_pre_date")),
+        s1_post_date=_day(raw.get("s1_post_date")),
+        s1_pre_vv_db=_float(raw.get("s1_pre_vv_db")),
+        s1_post_vv_db=_float(raw.get("s1_post_vv_db")),
+        s1_same_orbit=bool(raw.get("s1_same_orbit")),
+        inundation_confirmed=bool(raw.get("inundation_confirmed")),
+        inundation_area_ha=_float(raw.get("inundation_area_ha")),
+        inundation_geojson=raw.get("inundation_geojson")
+        if isinstance(raw.get("inundation_geojson"), dict)
+        else None,
+        receding_observed=bool(raw.get("receding_observed")),
+        recovery_slope=_float(raw.get("recovery_slope")),
+        recovery_date=_day(raw.get("recovery_date")),
+    )
+
+
+def _parse_moisture(raw: dict[str, Any] | None) -> MoistureInput | None:
+    if not isinstance(raw, dict):
+        return None
+    day = _day(raw.get("date") or raw.get("observed_at"))
+    if day is None:
+        return None
+    return MoistureInput(
+        available_at=_dt(raw.get("available_at")),
+        date=day,
+        ndmi=_float(raw.get("ndmi")),
+        ndvi=_float(raw.get("ndvi")),
+        ndmi_residual=_float(raw.get("ndmi_residual")),
+        precip_minus_et0_15d=_float(raw.get("precip_minus_et0_15d")),
+        independent_obs_count=_int(raw.get("independent_obs_count")) or 1,
+        has_irrigation_record=bool(raw.get("has_irrigation_record")),
+    )
+
+
+def _parse_wind(raw: dict[str, Any] | None) -> WindEventInput | None:
+    if not isinstance(raw, dict):
+        return None
+    day = _day(raw.get("wind_date") or raw.get("date"))
+    if day is None:
+        return None
+    return WindEventInput(
+        available_at=_dt(raw.get("available_at")),
+        wind_date=day,
+        gust_ms=_float(raw.get("gust_ms")),
+        pre_date=_day(raw.get("pre_date")),
+        post_date=_day(raw.get("post_date")),
+        optical_delta=_float(raw.get("optical_delta")),
+        s1_pre_date=_day(raw.get("s1_pre_date")),
+        s1_post_date=_day(raw.get("s1_post_date")),
+        s1_same_orbit=bool(raw.get("s1_same_orbit")),
+        s1_delta_db=_float(raw.get("s1_delta_db")),
+        phenology_excluded=bool(raw.get("phenology_excluded")),
+        in_season=bool(raw.get("in_season", True)),
+        has_post_image=bool(raw.get("has_post_image")),
     )
 
 

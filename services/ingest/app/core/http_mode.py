@@ -59,12 +59,13 @@ def cache_scene_result_http(
 ) -> dict[str, Any]:
     """通过 API HTTP 将 OSS 结果放入 Redis 待入库队列；默认可短缓冲合并握手。"""
     from agric_satellite_analysis_common.internal_api import cache_results
+    from app.land_risk.observations import attach_risk_observations
 
     result = cache_results(
         {
             "status": "success",
             "oss_urls": {label: json_url},
-            "extras": extras,
+            "extras": attach_risk_observations(extras),
         },
         timeout=30.0,
         flush=flush,
