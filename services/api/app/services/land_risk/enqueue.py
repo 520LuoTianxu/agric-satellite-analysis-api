@@ -406,7 +406,7 @@ def evaluate_from_envelope(
     observed_at = _dt(
         extras.get("acquired_at") or extras.get("observed_at") or result.get("date")
     )
-    auto_eval = getattr(settings, "land_risk_eval_enabled", False)
+    auto_eval = getattr(settings, "land_risk_eval_enabled", True)
     sensor = str(
         extras.get("sensor")
         or result.get("sensor")

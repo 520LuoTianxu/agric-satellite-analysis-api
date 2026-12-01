@@ -27,6 +27,11 @@ class ObservationHookTests(unittest.TestCase):
     def test_builder_does_not_invent_empty_payload(self):
         self.assertIsNone(build_risk_observations({"land_id": "24561"}))
 
+    def test_submit_flag_code_default_is_enabled(self):
+        from app.core.config import Settings
+
+        self.assertIs(Settings.model_fields["land_risk_submit_enabled"].default, True)
+
 
 if __name__ == "__main__":
     unittest.main()

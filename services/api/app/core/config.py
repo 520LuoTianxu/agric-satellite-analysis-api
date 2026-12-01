@@ -137,13 +137,13 @@ class Settings(BaseSettings):
     # Setting this true does not publish to production MQ; the router refuses.
     biweekly_dispatch_to_production: bool = False
 
-    # 地块风险第一期。默认关闭，避免迁移未执行时写入新表。
-    # 打开后，产品入库成功路径会登记输入；带结构化观测时才发布结果。
-    # 正式预警投影默认关闭，不自动写入现网 alerts 通知。
-    # 读写分别启用，迁移前保持关闭，暂停重算时仍可查询已发布历史。
-    land_risk_read_enabled: bool = False
-    land_risk_eval_enabled: bool = False
-    land_risk_alert_projection_enabled: bool = False
+    # 地块风险开关默认打开；环境变量仍可显式关闭。
+    # 打开评估后，产品入库成功路径会登记输入；带结构化观测时才发布结果。
+    # 正式预警投影默认打开。打开后若投影路径接通，可能自动写入现网 alerts 通知。
+    # 读写仍可分别启用，暂停重算时仍可查询已发布历史。
+    land_risk_read_enabled: bool = True
+    land_risk_eval_enabled: bool = True
+    land_risk_alert_projection_enabled: bool = True
 
 
 settings = Settings()
