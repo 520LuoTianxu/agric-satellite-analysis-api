@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from datetime import date, datetime, time, timedelta, timezone
-from hashlib import sha256
 
 import numpy as np
 from sqlalchemy import or_, select, text
@@ -29,8 +28,7 @@ from app.services.land_risk.constants import (
     SOURCE_S2_CLEAR,
     SOURCE_S2_DECLOUD,
 )
-from app.services.land_risk.evaluate import BundleInput, SHANGHAI, evaluate_bundle
-from app.services.land_risk.persist import persist_bundle
+from app.services.land_risk.evaluate import BundleInput, SHANGHAI
 from app.services.land_risk.seasons import attribute_seasons, current_season
 from app.services.land_risk.types import (
     FieldObservation,
@@ -93,58 +91,83 @@ def schedule_land_risk(session: Session, land_id: str, now: datetime) -> None:
     )
 
 
-
 def manual_risk_windows(session: Session, land_id: str) -> set[tuple[date, date]]:
     """一键补数授权只覆盖登记过的日期，不把地块变成全量自动评估。"""
-    rows = session.scalars(select(Job.params_json).where(
-        Job.land_id == land_id, Job.type == "land_data_bootstrap",
-        Job.status != "failed", Job.params_json["risk_requested"].astext == "true",
-    )).all()
-    return {(date.fromisoformat(row["date_from"]), date.fromisoformat(row["date_to"])) for row in rows}
+    rows = session.scalars(
+        select(Job.params_json).where(
+            Job.land_id == land_id,
+            Job.type == "land_data_bootstrap",
+            Job.status != "failed",
+            Job.params_json["risk_requested"].astext == "true",
+        )
+    ).all()
+    return {
+        (date.fromisoformat(row["date_from"]), date.fromisoformat(row["date_to"]))
+        for row in rows
+    }
 
 
 def schedule_manual_risk_window(
-    session: Session, land_id: str, start: date, end: date,
+    session: Session,
+    land_id: str,
+    start: date,
+    end: date,
 ) -> tuple[str, str | None]:
-    # 封入观测窗及已落库输入版本，历史区间不同、补到新产品都产生新的评估任务。
-    inputs = session.execute(text("""
-        WITH scenes AS (
-            SELECT count(*) AS total, max(ingested_at) AS latest
-            FROM agric_satellite.parcel_scene_products
-            WHERE land_id = :land AND date BETWEEN :start AND :end
-        ), weather AS (
-            SELECT count(*) AS total, max(updated_at) AS latest
-            FROM agric_satellite.weather_daily
-            WHERE land_id = :land AND date BETWEEN :start AND :end
-        )
-        SELECT scenes.total, scenes.latest, weather.total, weather.latest
-        FROM scenes CROSS JOIN weather
-    """), {"land": land_id, "start": start, "end": end}).one()
-    stamp = sha256("|".join(str(value) for value in inputs).encode()).hexdigest()
-    signature = f"{_MANUAL_PREFIX}{start.isoformat()}:{end.isoformat()}:{stamp}"
-    now = datetime.now(timezone.utc)
-    statement = insert(LandRiskJob).values(
-        land_id=land_id, capability=CAP_BUNDLE, algorithm_version=ALGORITHM_VERSION_PHASE1,
-        input_signature=signature, status="pending", available_at=now, updated_at=now,
+    """登记按季回放任务。当前截面已评估时，仍会为未发布的历史季重新排队。"""
+    from app.services.land_risk.season_replay import (
+        SEASON_WINDOW_PREFIX,
+        seasons_need_replay,
     )
-    job_id = session.scalar(statement.on_conflict_do_nothing(
-        constraint="land_risk_jobs_uniq"
-    ).returning(LandRiskJob.id))
-    if job_id is not None:
+
+    signature = f"{SEASON_WINDOW_PREFIX}{start.isoformat()}:{end.isoformat()}"
+    now = datetime.now(timezone.utc)
+    needs = seasons_need_replay(session, land_id, start, end, now=now)
+    existing = session.scalar(
+        select(LandRiskJob).where(
+            LandRiskJob.land_id == land_id,
+            LandRiskJob.capability == CAP_BUNDLE,
+            LandRiskJob.algorithm_version == ALGORITHM_VERSION_PHASE1,
+            LandRiskJob.input_signature == signature,
+        )
+    )
+    if existing is None:
+        job_id = session.scalar(
+            insert(LandRiskJob)
+            .values(
+                land_id=land_id,
+                capability=CAP_BUNDLE,
+                algorithm_version=ALGORITHM_VERSION_PHASE1,
+                input_signature=signature,
+                status="pending",
+                available_at=now,
+                updated_at=now,
+            )
+            .returning(LandRiskJob.id)
+        )
         return str(job_id), None
-    existing = session.scalar(select(LandRiskJob).where(
-        LandRiskJob.land_id == land_id, LandRiskJob.capability == CAP_BUNDLE,
-        LandRiskJob.algorithm_version == ALGORITHM_VERSION_PHASE1,
-        LandRiskJob.input_signature == signature,
-    ))
-    return str(existing.id), "risk_already_evaluated" if existing.status == "completed" else "risk_already_queued"
+    if existing.status in {"pending", "processing"}:
+        return str(existing.id), "risk_already_queued"
+    if existing.status == "completed" and not needs:
+        return str(existing.id), "risk_already_evaluated"
+    existing.status = "pending"
+    existing.available_at = now
+    existing.completed_at = None
+    existing.attempts = 0
+    existing.last_error = None
+    existing.updated_at = now
+    return str(existing.id), None
 
 
 def _manual_job_window(signature: str) -> tuple[date, date] | None:
-    if not signature.startswith(_MANUAL_PREFIX):
-        return None
-    start, end, _ = signature.removeprefix(_MANUAL_PREFIX).split(":")
-    return date.fromisoformat(start), date.fromisoformat(end)
+    from app.services.land_risk.season_replay import SEASON_WINDOW_PREFIX
+
+    if signature.startswith(SEASON_WINDOW_PREFIX):
+        start, end = signature.removeprefix(SEASON_WINDOW_PREFIX).split(":")
+        return date.fromisoformat(start), date.fromisoformat(end)
+    if signature.startswith(_MANUAL_PREFIX):
+        start, end, *_rest = signature.removeprefix(_MANUAL_PREFIX).split(":")
+        return date.fromisoformat(start), date.fromisoformat(end)
+    return None
 
 
 def _stored_plans(
@@ -243,7 +266,11 @@ def _scene_observation(
 
 
 def load_stored_bundle(
-    session: Session, land: LandParcel, as_of: datetime, *, window: tuple[date, date] | None = None
+    session: Session,
+    land: LandParcel,
+    as_of: datetime,
+    *,
+    window: tuple[date, date] | None = None,
 ) -> BundleInput:
     """从已经持久化的 S2 元数据和地块像元重建证据，缺少的空间对照保持未知。"""
     known_at = as_of
@@ -254,8 +281,13 @@ def load_stored_bundle(
     else:
         end = as_of.astimezone(SHANGHAI).date()
         start = end - timedelta(days=_HISTORY_DAYS)
-    query = {"land": land.land_id, "start": start, "end": end,
-             "as_of": as_of, "known_at": known_at}
+    query = {
+        "land": land.land_id,
+        "start": start,
+        "end": end,
+        "as_of": as_of,
+        "known_at": known_at,
+    }
     rows = [dict(row) for row in session.execute(text(_METADATA_SQL), query).mappings()]
 
     optical = [
@@ -315,14 +347,23 @@ def drain_land_risk_once() -> bool:
     with SyncSession.begin() as session:
         now = datetime.now(timezone.utc)
         # 未执行一期库迁移时保留周期轮询，但避免每轮报缺表。
-        if session.scalar(text("SELECT to_regclass('agric_satellite.land_risk_jobs')")) is None:
+        if (
+            session.scalar(text("SELECT to_regclass('agric_satellite.land_risk_jobs')"))
+            is None
+        ):
             return False
+        from app.services.land_risk.season_replay import (
+            SEASON_WINDOW_PREFIX as season_window_prefix,
+            replay_seasons_from_stored,
+        )
+
         job = session.scalar(
             select(LandRiskJob)
             .where(
                 or_(
                     LandRiskJob.input_signature == _RECOMPUTE_KEY,
                     LandRiskJob.input_signature.startswith(_MANUAL_PREFIX),
+                    LandRiskJob.input_signature.startswith(season_window_prefix),
                 ),
                 LandRiskJob.algorithm_version == ALGORITHM_VERSION_PHASE1,
                 LandRiskJob.status == "pending",
@@ -338,10 +379,11 @@ def drain_land_risk_once() -> bool:
             with session.begin_nested():
                 land = session.get(LandParcel, job.land_id)
                 if land is not None and land.deleted_at is None:
-                    persist_bundle(
-                        session, evaluate_bundle(load_stored_bundle(
-                            session, land, now, window=_manual_job_window(job.input_signature)
-                        ))
+                    replay_seasons_from_stored(
+                        session,
+                        land,
+                        now,
+                        window=_manual_job_window(job.input_signature),
                     )
             job.status = "completed"
             job.completed_at = now
