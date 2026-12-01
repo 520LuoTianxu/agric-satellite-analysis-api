@@ -178,9 +178,30 @@ def evaluate_bundle(payload: BundleInput) -> dict[str, Any]:
     attribution = attribute_seasons(
         payload.records,
         payload.plans,
-        [win for win in payload.optical_windows if win.end <= as_of_date],
+        [win for win in payload.optical_windows if win.start <= as_of_date],
     )
     season = current_season(attribution, as_of_date, payload.season_id)
+    if (
+        payload.season_id
+        and payload.season_id != "unknown"
+        and (season is None or season.get("season_id") != payload.season_id)
+    ):
+        # 调用方已指定要发布的季（按季回放），不能因为切片窗丢失就改写成 unknown。
+        start = payload.observation_start or as_of_date
+        season = {
+            "season_id": payload.season_id,
+            "start_date": start.isoformat(),
+            "end_date": as_of_date.isoformat(),
+            "crop_label": None,
+            "crop_confirmed": False,
+            "attribution_source": "optical",
+            "confidence": None,
+            "note": None,
+            "extras": {},
+        }
+        held = list(attribution.get("windows") or [])
+        if not any(item.get("season_id") == payload.season_id for item in held):
+            attribution = {**attribution, "windows": held + [season]}
     season_id = (season or {}).get("season_id") or "unknown"
     start, cutoff = _season_interval(attribution, season, as_of_date)
     if payload.observation_start is not None:

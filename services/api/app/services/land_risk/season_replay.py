@@ -20,6 +20,7 @@ from app.services.land_risk.constants import (
 from app.services.land_risk.evaluate import evaluate_bundle
 from app.services.land_risk.persist import persist_bundle
 from app.services.land_risk.seasons import attribute_seasons
+from app.services.land_risk.types import OpticalWindow
 
 UNKNOWN_SEASON = "unknown"
 SEASON_STAMP_PREFIX = "season-replay:"
@@ -167,6 +168,34 @@ def authorized_replay_window(
     return start, end
 
 
+def attributed_optical_windows(windows: list[dict]) -> list[OpticalWindow]:
+    """把已推断的季窗带回评估，避免按单季切片再推断时丢掉 season_id。"""
+    out: list[OpticalWindow] = []
+    for item in windows:
+        start_raw = item.get("start_date")
+        if not start_raw:
+            continue
+        end_raw = item.get("end_date")
+        out.append(
+            OpticalWindow(
+                date.fromisoformat(start_raw),
+                date.fromisoformat(end_raw) if end_raw else date.max,
+            )
+        )
+    return out
+
+
+def bind_bundle_to_target(
+    bundle, target: ReplayTarget, windows: list[dict]
+):
+    """使用全量季窗和目标 season_id，而不是切片上重新推断的空窗。"""
+    return replace(
+        bundle,
+        season_id=None if target.kind == "gap" else target.season_id,
+        optical_windows=attributed_optical_windows(windows),
+    )
+
+
 def infer_replay_windows(
     session: Session,
     land: LandParcel,
@@ -300,12 +329,8 @@ def replay_seasons_from_stored(
     if start > end:
         return {"published": [], "skipped": []}
 
-    adjusted = bind_targets_to_window(
-        infer_replay_windows(session, land, now, start, end),
-        today,
-        start,
-        end,
-    )
+    windows = infer_replay_windows(session, land, now, start, end)
+    adjusted = bind_targets_to_window(windows, today, start, end)
 
     published: list[dict[str, Any]] = []
     skipped: list[str] = []
@@ -320,8 +345,8 @@ def replay_seasons_from_stored(
         bundle = load_stored_bundle(
             session, land, now, window=(target.start, target.as_of_date)
         )
-        if target.kind != "gap":
-            bundle = replace(bundle, season_id=target.season_id)
+        # 切片再推断常得到空窗，会把已结束季发布成 unknown；改用全量已推断季窗。
+        bundle = bind_bundle_to_target(bundle, target, windows)
         # load_stored_bundle 已把 as_of 卡到窗末；进行中的季窗末日就是今天。
         result = evaluate_bundle(bundle)
         persist_bundle(session, result)
