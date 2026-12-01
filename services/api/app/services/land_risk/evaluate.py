@@ -17,21 +17,40 @@ from app.services.land_risk.constants import (
     CARD_WAITING_INPUT,
     JUDGMENT_NONE,
     LIFECYCLE_OPEN,
+    RISK_CANOPY_MOISTURE,
     RISK_DUAL_SEASON,
+    RISK_EMERGENCE_GAP,
+    RISK_GREENUP,
     RISK_GROWTH_LAG,
+    RISK_LODGING,
     RISK_PATCH_EXPANSION,
+    RISK_PONDING,
     RISK_SEASON_STATUS,
+    RISK_STABLE_LOW,
 )
+from app.services.land_risk.crop_context import build_crop_context
+from app.services.land_risk.emergence import assess_emergence
+from app.services.land_risk.fingerprint import assess_fingerprint
+from app.services.land_risk.greenup import assess_greenup
 from app.services.land_risk.growth_lag import assess_growth_lag
+from app.services.land_risk.lodging import assess_lodging
+from app.services.land_risk.moisture import assess_moisture
 from app.services.land_risk.patch_replay import assess_patch_replay
+from app.services.land_risk.ponding import assess_ponding
 from app.services.land_risk.quality import assess_scene, coverage_status
 from app.services.land_risk.seasons import attribute_seasons, current_season
 from app.services.land_risk.types import (
+    EmergenceInput,
     FieldObservation,
+    FingerprintInput,
+    GreenupInput,
+    MoistureInput,
     OpticalWindow,
     PlantingRecord,
+    PondingInput,
     QualityInput,
     RainWindow,
+    WindEventInput,
 )
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -61,6 +80,13 @@ class BundleInput:
     common_coverage_fraction: float | None = None
     season_id: str | None = None
     input_version: str = "1"
+    greenup: GreenupInput | None = None
+    emergence: EmergenceInput | None = None
+    fingerprint: FingerprintInput | None = None
+    ponding: PondingInput | None = None
+    ponding_events: list[PondingInput] = field(default_factory=list)
+    moisture: MoistureInput | None = None
+    wind_events: list[WindEventInput] = field(default_factory=list)
 
 
 def _input_signature(payload: BundleInput) -> str:
@@ -132,14 +158,62 @@ def evaluate_bundle(payload: BundleInput) -> dict[str, Any]:
         common_coverage_fraction=payload.common_coverage_fraction,
     )
 
+    greenup = assess_greenup(payload.greenup) if payload.greenup is not None else None
+    emergence = assess_emergence(payload.emergence) if payload.emergence is not None else None
+    fingerprint = assess_fingerprint(payload.fingerprint) if payload.fingerprint is not None else None
+    ponding_inputs = list(payload.ponding_events or [])
+    if payload.ponding is not None:
+        ponding_inputs = [payload.ponding] + [
+            item for item in ponding_inputs if item is not payload.ponding
+        ]
+    ponding_results = [assess_ponding(item) for item in ponding_inputs]
+    ponding = _pick_ponding(ponding_results)
+    moisture = assess_moisture(payload.moisture) if payload.moisture is not None else None
+    lodging_results = [assess_lodging(item) for item in payload.wind_events]
+    lodging = _pick_lodging(lodging_results)
+
+    plan_docs = [
+        {
+            "crop": rec.crop,
+            "crop_label": rec.crop,
+            "sow_date": rec.sow_date.isoformat() if rec.sow_date else None,
+            "harvest_date": rec.harvest_date.isoformat() if rec.harvest_date else None,
+            "season_id": rec.season_id,
+            "source": rec.source,
+        }
+        for rec in payload.plans
+    ]
+    crop_bundle = build_crop_context(
+        season=season, attribution=attribution, plans=plan_docs, as_of=as_of_date
+    )
+    crop_context = crop_bundle["crop"]
+    phenology = crop_bundle["phenology"]
+
     headline = risk_copy.compose_headline(
-        coverage=coverage, lag=lag, replay=replay, season=attribution
+        coverage=coverage,
+        lag=lag,
+        replay=replay,
+        season=attribution,
+        emergence=emergence,
+        ponding=ponding,
+        moisture=moisture,
+        lodging=lodging,
+        greenup=greenup,
     )
     # 缺测优先于「未发现新风险」：若覆盖状态是等待/不足，且没有已确认实测异常。
     if coverage.get("card_status") in {CARD_INSUFFICIENT_DATA, CARD_WAITING_INPUT}:
-        if lag.get("card_status") != "observed_anomaly":
+        has_anomaly = any(
+            item and item.get("card_status") == "observed_anomaly"
+            for item in (lag, emergence, ponding, moisture, lodging)
+        )
+        if not has_anomaly:
             headline = risk_copy.compose_headline(
-                coverage=coverage, lag=None, replay=None, season=attribution
+                coverage=coverage,
+                lag=None,
+                replay=None,
+                season=attribution,
+                greenup=greenup,
+                ponding=ponding,
             )
 
     events = _events_from_results(
@@ -155,16 +229,37 @@ def evaluate_bundle(payload: BundleInput) -> dict[str, Any]:
         available_at=_available_at(payload),
         evaluated_at=evaluated_at,
         input_version=payload.input_version,
+        greenup=greenup,
+        emergence=emergence,
+        fingerprint=fingerprint,
+        ponding_results=ponding_results,
+        moisture=moisture,
+        lodging_results=lodging_results,
+        crop_context=crop_context,
+        phenology=phenology,
     )
     return {
         "land_id": payload.land_id,
         "season_id": season_id,
         "season": season,
         "attribution": attribution,
+        "crop_context": crop_context,
+        "phenology": phenology,
         "headline": headline,
         "coverage": coverage,
         "growth_lag": lag,
         "patch_replay": replay,
+        "greenup": greenup,
+        "emergence": emergence,
+        "fingerprint": fingerprint,
+        "ponding": ponding,
+        "ponding_events": ponding_results,
+        "moisture": moisture,
+        "lodging": lodging,
+        "lodging_events": lodging_results,
+        "layers": {
+            "stable_low_zone": fingerprint if fingerprint and fingerprint.get("layer_available") else None
+        },
         "evidence_scenes": scenes,
         "events": events,
         "algorithm_version": ALGORITHM_VERSION,
@@ -177,6 +272,23 @@ def evaluate_bundle(payload: BundleInput) -> dict[str, Any]:
         "published_at": evaluated_at.isoformat(),
         "as_of": as_of.isoformat(),
     }
+
+
+def _pick_ponding(results: list[dict]) -> dict | None:
+    if not results:
+        return None
+    order = {
+        "observed_anomaly": 0,
+        "recovered": 1,
+        "insufficient_data": 2,
+        "waiting_input": 3,
+        "no_new_risk": 4,
+    }
+    return sorted(results, key=lambda item: order.get(item.get("card_status"), 9))[0]
+
+
+def _pick_lodging(results: list[dict]) -> dict | None:
+    return _pick_ponding(results)
 
 
 def _available_at(payload: BundleInput) -> datetime:
@@ -262,6 +374,14 @@ def _events_from_results(
     available_at: datetime,
     evaluated_at: datetime,
     input_version: str,
+    greenup: dict | None = None,
+    emergence: dict | None = None,
+    fingerprint: dict | None = None,
+    ponding_results: list[dict] | None = None,
+    moisture: dict | None = None,
+    lodging_results: list[dict] | None = None,
+    crop_context: dict | None = None,
+    phenology: dict | None = None,
 ) -> list[dict[str, Any]]:
     events: list[dict[str, Any]] = []
     lag_copy = risk_copy.growth_lag_copy(lag)
@@ -282,7 +402,13 @@ def _events_from_results(
             evaluated_at=evaluated_at,
             as_of=as_of,
             input_version=input_version,
-            evidence={"growth_lag": lag, "ranking": lag.get("ranking")},
+            evidence={
+                "growth_lag": lag,
+                "ranking": lag.get("ranking"),
+                "alert_eligible": bool(
+                    lag.get("card_status") == "observed_anomaly" and lag.get("confirmed")
+                ),
+            },
         )
     )
     replay_copy = risk_copy.patch_replay_copy(replay)
@@ -303,7 +429,10 @@ def _events_from_results(
             evaluated_at=evaluated_at,
             as_of=as_of,
             input_version=input_version,
-            evidence={"patch_replay": replay},
+            evidence={
+                "patch_replay": replay,
+                "alert_eligible": bool(replay.get("expanding") and not replay.get("stable")),
+            },
         )
     )
     season_copy = risk_copy.season_copy(attribution, season)
@@ -348,7 +477,161 @@ def _events_from_results(
                 evaluated_at=evaluated_at,
                 as_of=as_of,
                 input_version=input_version,
-                evidence={"coverage": coverage},
+                evidence={"coverage": coverage, "alert_eligible": False},
+            )
+        )
+    context_ev = {"crop_context": crop_context, "phenology": phenology}
+    if greenup is not None:
+        gcopy = risk_copy.greenup_copy(greenup)
+        events.append(
+            _event(
+                land_id=land_id,
+                season_id=season_id,
+                risk_type=RISK_GREENUP,
+                event_key="greenup",
+                lifecycle=greenup.get("lifecycle") or LIFECYCLE_OPEN,
+                judgment_status=greenup.get("judgment_status") or JUDGMENT_NONE,
+                card_status=greenup["card_status"],
+                summary=gcopy["summary"],
+                action_kind=gcopy["action_kind"],
+                action_label=gcopy["action_label"],
+                observed_at=None,
+                available_at=available_at,
+                evaluated_at=evaluated_at,
+                as_of=as_of,
+                input_version=input_version,
+                evidence={**context_ev, "greenup": greenup, "alert_eligible": False},
+            )
+        )
+    if emergence is not None:
+        ecopy = risk_copy.emergence_copy(emergence)
+        events.append(
+            _event(
+                land_id=land_id,
+                season_id=season_id,
+                risk_type=RISK_EMERGENCE_GAP,
+                event_key="emergence",
+                lifecycle=emergence.get("lifecycle") or LIFECYCLE_OPEN,
+                judgment_status=emergence.get("judgment_status") or JUDGMENT_NONE,
+                card_status=emergence["card_status"],
+                summary=ecopy["summary"],
+                action_kind=ecopy["action_kind"],
+                action_label=ecopy["action_label"],
+                observed_at=as_of if emergence.get("date") else None,
+                available_at=available_at,
+                evaluated_at=evaluated_at,
+                as_of=as_of,
+                input_version=input_version,
+                evidence={
+                    **context_ev,
+                    "emergence": emergence,
+                    "alert_eligible": bool(emergence.get("alert_eligible")),
+                },
+            )
+        )
+    if fingerprint is not None:
+        fcopy = risk_copy.fingerprint_copy(fingerprint)
+        events.append(
+            _event(
+                land_id=land_id,
+                season_id=season_id,
+                risk_type=RISK_STABLE_LOW,
+                event_key="fingerprint",
+                lifecycle=LIFECYCLE_OPEN,
+                judgment_status=JUDGMENT_NONE,
+                card_status=fingerprint["card_status"],
+                summary=fcopy["summary"],
+                action_kind=fcopy["action_kind"],
+                action_label=fcopy["action_label"],
+                observed_at=None,
+                available_at=available_at,
+                evaluated_at=evaluated_at,
+                as_of=as_of,
+                input_version=input_version,
+                evidence={
+                    **context_ev,
+                    "fingerprint": fingerprint,
+                    "alert_eligible": False,
+                },
+            )
+        )
+    for ponding in ponding_results or []:
+        pcopy = risk_copy.ponding_copy(ponding)
+        events.append(
+            _event(
+                land_id=land_id,
+                season_id=season_id,
+                risk_type=RISK_PONDING,
+                event_key=ponding.get("event_key") or "rain",
+                lifecycle=ponding.get("lifecycle") or LIFECYCLE_OPEN,
+                judgment_status=ponding.get("judgment_status") or JUDGMENT_NONE,
+                card_status=ponding["card_status"],
+                summary=pcopy["summary"],
+                action_kind=pcopy["action_kind"],
+                action_label=pcopy["action_label"],
+                observed_at=as_of if ponding.get("inundation_confirmed") else None,
+                available_at=available_at,
+                evaluated_at=evaluated_at,
+                as_of=as_of,
+                input_version=input_version,
+                evidence={
+                    **context_ev,
+                    "ponding": ponding,
+                    "recovery": ponding.get("recovery"),
+                    "alert_eligible": bool(ponding.get("alert_eligible")),
+                },
+            )
+        )
+    if moisture is not None:
+        mcopy = risk_copy.moisture_copy(moisture)
+        events.append(
+            _event(
+                land_id=land_id,
+                season_id=season_id,
+                risk_type=RISK_CANOPY_MOISTURE,
+                event_key="canopy",
+                lifecycle=moisture.get("lifecycle") or LIFECYCLE_OPEN,
+                judgment_status=moisture.get("judgment_status") or JUDGMENT_NONE,
+                card_status=moisture["card_status"],
+                summary=mcopy["summary"],
+                action_kind=mcopy["action_kind"],
+                action_label=mcopy["action_label"],
+                observed_at=as_of if moisture.get("date") else None,
+                available_at=available_at,
+                evaluated_at=evaluated_at,
+                as_of=as_of,
+                input_version=input_version,
+                evidence={
+                    **context_ev,
+                    "moisture": moisture,
+                    "alert_eligible": bool(moisture.get("alert_eligible")),
+                },
+            )
+        )
+    for lodging in lodging_results or []:
+        lcopy = risk_copy.lodging_copy(lodging)
+        events.append(
+            _event(
+                land_id=land_id,
+                season_id=season_id,
+                risk_type=RISK_LODGING,
+                event_key=lodging.get("event_key") or "wind",
+                lifecycle=lodging.get("lifecycle") or LIFECYCLE_OPEN,
+                judgment_status=lodging.get("judgment_status") or JUDGMENT_NONE,
+                card_status=lodging["card_status"],
+                summary=lcopy["summary"],
+                action_kind=lcopy["action_kind"],
+                action_label=lcopy["action_label"],
+                observed_at=as_of if lodging.get("wind_date") else None,
+                available_at=available_at,
+                evaluated_at=evaluated_at,
+                as_of=as_of,
+                input_version=input_version,
+                evidence={
+                    **context_ev,
+                    "lodging": lodging,
+                    "alert_eligible": bool(lodging.get("alert_eligible")),
+                },
             )
         )
     return events

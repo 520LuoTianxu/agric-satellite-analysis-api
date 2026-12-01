@@ -51,6 +51,22 @@ def _looks_like_overwinter(window: OpticalWindow) -> bool:
     return crosses_year and autumn and early_summer_end
 
 
+
+def _looks_like_summer_maize(window: OpticalWindow) -> bool:
+    """夏作窗：初夏起、秋前结束。只作轮作指纹判断，不是品种鉴定。"""
+    if window.end <= window.start:
+        return False
+    return 5 <= window.start.month <= 7 and 8 <= window.end.month <= 10
+
+
+def _optical_crop_judgment(window: OpticalWindow) -> str | None:
+    if _looks_like_overwinter(window):
+        return "冬小麦"
+    if _looks_like_summer_maize(window):
+        return "夏玉米"
+    return None
+
+
 def _merge_overwinter(windows: list[OpticalWindow]) -> list[OpticalWindow]:
     """避免 #111 把秋峰—越冬谷—春峰切成两段或丢掉秋峰。"""
     if len(windows) < 2:
@@ -139,17 +155,21 @@ def attribute_seasons(
         merged = _merge_overwinter(optical_windows)
         for win in merged:
             overwinter = _looks_like_overwinter(win)
+            judged = _optical_crop_judgment(win)
             windows.append(
                 SeasonWindow(
                     season_id=_season_id("optical", win.start, win.end, None),
                     start=win.start,
                     end=win.end,
-                    crop_label="越冬作物" if overwinter else None,
+                    crop_label=judged,
                     crop_confirmed=False,
                     attribution_source=ATTR_OPTICAL,
                     confidence="low",
-                    note="optical_unconfirmed",
-                    extras={"overwinter_unsplit": overwinter},
+                    note="rotation_fingerprint_judgment" if judged else "optical_unconfirmed",
+                    extras={
+                        "overwinter_unsplit": overwinter,
+                        "crop_judgment": bool(judged),
+                    },
                 )
             )
         source = ATTR_OPTICAL

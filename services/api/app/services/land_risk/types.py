@@ -85,3 +85,114 @@ class SeasonWindow:
     confidence: str
     note: str | None = None
     extras: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ZoneMidpoint:
+    zone: str
+    midpoint_date: date | None
+    delta_days: int | None = None
+
+
+@dataclass(frozen=True)
+class GreenupInput:
+    """能力 03：遥感增绿中点，不是农学返青日。"""
+
+    midpoint_date: date | None
+    midpoint_uncertainty_days: float | None = None
+    winter_platform_date: date | None = None
+    winter_platform_value: float | None = None
+    spring_obs_count: int = 0
+    zone_midpoints: tuple[ZoneMidpoint, ...] = ()
+    ring_used_for_timing: bool = False
+    crop_label: str | None = None
+    season_id: str | None = None
+
+
+@dataclass(frozen=True)
+class EmergenceInput:
+    """能力 05：出苗后缺绿斑。无播种日不得编缺苗面积。"""
+
+    sow_date: date | None = None
+    window_start: date | None = None
+    window_end: date | None = None
+    window_estimated: bool = False
+    field_greened: bool = False
+    field_median: float | None = None
+    index_name: str = "savi"
+    patch_area_ha: float | None = None
+    patch_geojson: dict[str, Any] | None = None
+    patch_label: str | None = None
+    persistent: bool = False
+    obs_count: int = 0
+    date: date | None = None
+
+
+@dataclass(frozen=True)
+class FingerprintInput:
+    """能力 06：多年条带指纹。可比较季不足 3 个时不生成图层。"""
+
+    comparable_seasons: int = 0
+    ratio_threshold: float = 0.75
+    core_area_ha: float | None = None
+    core_fraction: float | None = None
+    geojson: dict[str, Any] | None = None
+    season_kind: str | None = None
+    season_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PondingInput:
+    """能力 08/09：雨后滞水及附在同一事件上的退水恢复。"""
+
+    rain_start: date
+    rain_end: date
+    amount_mm: float | None = None
+    peak_mm: float | None = None
+    days_since_rain: int | None = None
+    has_qualified_optical_within_7d: bool | None = None
+    optical_date: date | None = None
+    mndwi_median: float | None = None
+    mndwi_water_fraction: float | None = None
+    s1_pre_date: date | None = None
+    s1_post_date: date | None = None
+    s1_pre_vv_db: float | None = None
+    s1_post_vv_db: float | None = None
+    s1_same_orbit: bool = False
+    inundation_confirmed: bool = False
+    inundation_area_ha: float | None = None
+    inundation_geojson: dict[str, Any] | None = None
+    receding_observed: bool = False
+    recovery_slope: float | None = None
+    recovery_date: date | None = None
+
+
+@dataclass(frozen=True)
+class MoistureInput:
+    """能力 11：冠层水分指数偏离，不断言根区缺水。"""
+
+    date: date
+    ndmi: float | None = None
+    ndvi: float | None = None
+    ndmi_residual: float | None = None
+    precip_minus_et0_15d: float | None = None
+    independent_obs_count: int = 1
+    has_irrigation_record: bool = False
+
+
+@dataclass(frozen=True)
+class WindEventInput:
+    """能力 13：风后倒伏核查。不能排除物候则保持待核实。"""
+
+    wind_date: date
+    gust_ms: float | None = None
+    pre_date: date | None = None
+    post_date: date | None = None
+    optical_delta: float | None = None
+    s1_pre_date: date | None = None
+    s1_post_date: date | None = None
+    s1_same_orbit: bool = False
+    s1_delta_db: float | None = None
+    phenology_excluded: bool = False
+    in_season: bool = True
+    has_post_image: bool = False

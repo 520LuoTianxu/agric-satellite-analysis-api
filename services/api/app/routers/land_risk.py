@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.middleware.risk_auth import RiskContext, get_risk_context
-from app.services.land_risk.reads import risk_detail, risk_history, risk_summary
+from app.services.land_risk.reads import risk_alerts, risk_detail, risk_history, risk_summary
 
 router = APIRouter(tags=["land-risk"])
 Context = Annotated[RiskContext, Depends(get_risk_context)]
@@ -48,3 +48,13 @@ async def get_risk_history(
     return await risk_history(
         db, land_id, ctx.base_id, season_id=season_id, limit=limit, offset=offset
     )
+
+@router.get("/lands/{land_id}/risk-alerts")
+async def get_risk_alerts(
+    land_id: str,
+    ctx: Context,
+    db: Database,
+    season_id: str | None = Query(None),
+):
+    return await risk_alerts(db, land_id, ctx.base_id, season_id)
+

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from datetime import date, datetime, timezone
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 from sqlalchemy import select
@@ -26,7 +28,86 @@ from app.services.land_risk.constants import (
     RISK_GROWTH_LAG,
     RISK_PATCH_EXPANSION,
     RISK_SEASON_STATUS,
+    RISK_STABLE_LOW,
+    RISK_GREENUP,
 )
+from app.services.land_risk.crop_context import alert_is_relevant, build_crop_context
+
+
+
+
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+def _season_doc(row: LandRiskSeasonSnapshot) -> dict:
+    extras = {}
+    note = None
+    for item in row.windows or []:
+        if item.get("season_id") == row.season_id:
+            extras = item.get("extras") or {}
+            note = item.get("note")
+            break
+    return {
+        "season_id": row.season_id,
+        "start_date": row.start_date.isoformat(),
+        "end_date": row.end_date.isoformat() if row.end_date else None,
+        "crop_label": row.crop_label,
+        "crop_confirmed": row.crop_confirmed,
+        "attribution_source": row.attribution_source,
+        "confidence": row.confidence,
+        "note": note,
+        "extras": extras,
+    }
+
+
+def _as_of_date(event_docs: list[dict]) -> date:
+    times = []
+    for item in event_docs:
+        raw = item.get("as_of") or item.get("published_at")
+        if raw:
+            try:
+                times.append(datetime.fromisoformat(raw.replace("Z", "+00:00")))
+            except ValueError:
+                continue
+    if times:
+        return max(times).astimezone(SHANGHAI).date()
+    return datetime.now(timezone.utc).astimezone(SHANGHAI).date()
+
+
+def _fingerprint_layer(event_docs: list[dict]) -> dict | None:
+    for item in event_docs:
+        if item.get("risk_type") != RISK_STABLE_LOW:
+            continue
+        fp = (item.get("evidence") or {}).get("fingerprint") or {}
+        if fp.get("layer_available"):
+            return {
+                "layer_id": "stable_low_zone",
+                "title": "稳定低位区",
+                "risk_id": item.get("risk_id"),
+                "core_area_ha": fp.get("core_area_ha"),
+                "core_fraction": fp.get("core_fraction"),
+                "comparable_seasons": fp.get("comparable_seasons"),
+                "geojson": fp.get("geojson"),
+                "expanding": False,
+                "cause_stated": False,
+                "summary": item.get("summary"),
+            }
+    return None
+
+
+def _greenup_supplement(event_docs: list[dict]) -> dict | None:
+    for item in event_docs:
+        if item.get("risk_type") != RISK_GREENUP:
+            continue
+        return {
+            "risk_id": item.get("risk_id"),
+            "summary": item.get("summary"),
+            "card_status": item.get("card_status"),
+            "greenup": (item.get("evidence") or {}).get("greenup"),
+            "action_kind": item.get("action_kind"),
+            "action_label": item.get("action_label"),
+        }
+    return None
 
 
 async def authorized_land(db: AsyncSession, land_id: str, base_id: str) -> LandParcel:
@@ -113,6 +194,7 @@ def _event_out(event: LandRiskEvent, revision: LandRiskRevision | None) -> dict:
         "last_observed_at": event.last_observed_at.isoformat()
         if event.last_observed_at
         else None,
+        "alert_eligible": bool((evidence or {}).get("alert_eligible")),
     }
 
 
@@ -134,18 +216,7 @@ async def risk_summary(
 ) -> dict:
     await authorized_land(db, land_id, base_id)
     seasons = await _current_seasons(db, land_id)
-    season_docs = [
-        {
-            "season_id": row.season_id,
-            "start_date": row.start_date.isoformat(),
-            "end_date": row.end_date.isoformat() if row.end_date else None,
-            "crop_label": row.crop_label,
-            "crop_confirmed": row.crop_confirmed,
-            "attribution_source": row.attribution_source,
-            "confidence": row.confidence,
-        }
-        for row in seasons
-    ]
+    season_docs = [_season_doc(row) for row in seasons]
     chosen = None
     if season_id:
         chosen = next((s for s in season_docs if s["season_id"] == season_id), None)
@@ -209,6 +280,42 @@ async def risk_summary(
         for item in event_docs
         if primary is None or item["risk_id"] != primary["risk_id"]
     ]
+    crop_bundle = build_crop_context(
+        season=chosen,
+        attribution=attribution,
+        plans=None,
+        as_of=_as_of_date(event_docs),
+    )
+    # 首屏摘要不要把 03/06 当成主结论。
+    if primary and primary.get("risk_type") in {RISK_GREENUP, RISK_STABLE_LOW}:
+        rest = [item for item in event_docs if item["risk_id"] != primary["risk_id"]]
+        primary = _pick_primary(rest) or primary
+        headline = {
+            "card_status": (primary or {}).get("card_status") or CARD_WAITING_INPUT,
+            "card_status_label": risk_copy.card_status_label(
+                (primary or {}).get("card_status") or CARD_WAITING_INPUT
+            ),
+            "summary": (primary or {}).get("summary") or "还没有已发布的本季风险结果",
+            "observed_label": f"观测 {primary['observed_at'][:10]}"
+            if primary and primary.get("observed_at")
+            else None,
+            "action_kind": (primary or {}).get("action_kind") or "none",
+            "action_label": (primary or {}).get("action_label"),
+        }
+        history = [
+            {
+                "risk_id": item["risk_id"],
+                "risk_type": item["risk_type"],
+                "card_status": item.get("card_status"),
+                "card_status_label": item.get("card_status_label"),
+                "summary": item.get("summary"),
+                "published_at": item.get("published_at"),
+                "lifecycle": item.get("lifecycle"),
+            }
+            for item in event_docs
+            if primary is None or item["risk_id"] != primary["risk_id"]
+        ]
+    headline["greenup_supplement"] = _greenup_supplement(event_docs)
     return {
         "land_id": land_id,
         "season": chosen,
@@ -220,6 +327,10 @@ async def risk_summary(
         "history": history,
         "evidence_scenes": evidence_scenes,
         "attribution": attribution,
+        "crop_context": crop_bundle["crop"],
+        "phenology": crop_bundle["phenology"],
+        "layers": {"stable_low_zone": _fingerprint_layer(event_docs)},
+        "supplements": {"greenup": _greenup_supplement(event_docs)},
     }
 
 
@@ -303,3 +414,31 @@ async def risk_history(
 
 # 类型常量导出，便于测试对照。
 PRIMARY_TYPES = (RISK_GROWTH_LAG, RISK_PATCH_EXPANSION, RISK_DUAL_SEASON, RISK_SEASON_STATUS)
+
+
+async def risk_alerts(
+    db: AsyncSession, land_id: str, base_id: str, season_id: str | None
+) -> dict:
+    """只返回此刻与作物、生育期相关的已发布业务预警。03/06/影像证据不进列表。"""
+    summary = await risk_summary(db, land_id, base_id, season_id)
+    crop = summary.get("crop_context") or {}
+    phenology = summary.get("phenology") or {}
+    items = []
+    for item in summary.get("events") or []:
+        eligible = bool((item.get("evidence") or {}).get("alert_eligible") or item.get("alert_eligible"))
+        if alert_is_relevant(
+            item.get("risk_type") or "",
+            alert_eligible=eligible,
+            crop_context=crop,
+            phenology=phenology,
+        ):
+            items.append(item)
+    return {
+        "land_id": land_id,
+        "season_id": (summary.get("season") or {}).get("season_id") if summary.get("season") else season_id,
+        "season": summary.get("season"),
+        "crop_context": crop,
+        "phenology": phenology,
+        "items": items,
+        "total": len(items),
+    }

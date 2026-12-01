@@ -60,6 +60,9 @@ class Settings(BaseSettings):
     # 每个下载机地块任务的检索/读取窗口边长；地块指标仍按原始边界掩膜。
     processing_window_km: float = 10.0
 
+    # 下载机向 API 报送风险观测。默认关闭，且不直连 API Postgres / Redis。
+    land_risk_submit_enabled: bool = False
+
     # Soil Data
     soilgrids_wcs_base_url: str = "https://maps.isric.org/mapserv"
     polaris_s3_bucket: str = "polaris-soil-data"
