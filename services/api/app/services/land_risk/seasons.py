@@ -53,6 +53,65 @@ def _looks_like_overwinter(window: OpticalWindow) -> bool:
 
 
 
+
+def classify_optical_window_kind(start: date, end: date | None) -> str | None:
+    """按窗口时间区分越冬季与夏作季，不是品种鉴定。"""
+    finish = end or start
+    if start.month >= 9 or start.month <= 1:
+        if finish.month <= 7 or finish.month >= 9:
+            return "overwinter"
+    if start.month <= 3 and 4 <= finish.month <= 7:
+        return "overwinter"
+    if 5 <= start.month <= 8 and 6 <= finish.month <= 11:
+        return "summer"
+    return None
+
+
+def _window_dates(window: dict) -> tuple[date, date | None] | None:
+    raw_start = window.get("start_date") or window.get("start")
+    if not raw_start:
+        return None
+    start = raw_start if isinstance(raw_start, date) else date.fromisoformat(str(raw_start)[:10])
+    raw_end = window.get("end_date") or window.get("end")
+    end = None
+    if raw_end:
+        end = raw_end if isinstance(raw_end, date) else date.fromisoformat(str(raw_end)[:10])
+    return start, end
+
+
+def _may_fill_optical_crop(window: dict) -> bool:
+    if window.get("crop_confirmed") or window.get("crop_label"):
+        return False
+    source = window.get("attribution_source") or ""
+    return source in {"", ATTR_OPTICAL}
+
+
+def apply_optical_crop_fallback(windows: list[dict]) -> list[dict]:
+    """无本田方案或田间核实时的作物兜底：两季为冬小麦+夏玉米，一季按窗口时间判断小麦或玉米。"""
+    if not windows:
+        return windows
+    kinds = []
+    for window in windows:
+        parsed = _window_dates(window)
+        kinds.append(classify_optical_window_kind(*parsed) if parsed else None)
+    present = {kind for kind in kinds if kind}
+    dual = "overwinter" in present and "summer" in present
+    filled: list[dict] = []
+    for window, kind in zip(windows, kinds):
+        item = dict(window)
+        if kind and _may_fill_optical_crop(item):
+            if dual:
+                item["crop_label"] = "冬小麦" if kind == "overwinter" else "夏玉米"
+            else:
+                item["crop_label"] = "小麦" if kind == "overwinter" else "玉米"
+            extras = dict(item.get("extras") or {})
+            extras["crop_judgment"] = True
+            extras["crop_judgment_rule"] = "dual_rotation" if dual else "single_season_calendar"
+            item["extras"] = extras
+        filled.append(item)
+    return filled
+
+
 def _merge_overwinter(windows: list[OpticalWindow]) -> list[OpticalWindow]:
     """避免 #111 把秋峰—越冬谷—春峰切成两段或丢掉秋峰。"""
     if len(windows) < 2:
@@ -213,21 +272,24 @@ def attribute_seasons(
                     }
 
     freeze_stage_compare = not crop_confirmed
+    payload_windows = [
+        {
+            "season_id": w.season_id,
+            "start_date": w.start.isoformat(),
+            "end_date": w.end.isoformat() if w.end else None,
+            "crop_label": w.crop_label,
+            "crop_confirmed": w.crop_confirmed,
+            "attribution_source": w.attribution_source,
+            "confidence": w.confidence,
+            "note": w.note,
+            "extras": w.extras,
+        }
+        for w in windows
+    ]
+    if source == ATTR_OPTICAL:
+        payload_windows = apply_optical_crop_fallback(payload_windows)
     return {
-        "windows": [
-            {
-                "season_id": w.season_id,
-                "start_date": w.start.isoformat(),
-                "end_date": w.end.isoformat() if w.end else None,
-                "crop_label": w.crop_label,
-                "crop_confirmed": w.crop_confirmed,
-                "attribution_source": w.attribution_source,
-                "confidence": w.confidence,
-                "note": w.note,
-                "extras": w.extras,
-            }
-            for w in windows
-        ],
+        "windows": payload_windows,
         "attribution_source": source,
         "crop_confirmed": crop_confirmed,
         "unconfirmed_dual": unconfirmed_dual,

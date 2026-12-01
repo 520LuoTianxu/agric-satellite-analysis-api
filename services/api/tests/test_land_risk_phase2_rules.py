@@ -442,10 +442,11 @@ class SeasonJudgmentTests(unittest.TestCase):
             ],
         )
         labels = [w["crop_label"] for w in result["windows"]]
-        self.assertEqual(labels, [None, None])
+        self.assertEqual(labels, ["冬小麦", "夏玉米"])
         self.assertFalse(result["crop_confirmed"])
         self.assertTrue(all(not w["crop_confirmed"] for w in result["windows"]))
         self.assertTrue(result["unconfirmed_dual"])
+        self.assertTrue(all(w["extras"].get("crop_judgment") for w in result["windows"]))
 
 
 class BundlePhase2Tests(unittest.TestCase):

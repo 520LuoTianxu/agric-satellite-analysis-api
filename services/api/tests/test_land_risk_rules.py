@@ -16,7 +16,7 @@ from app.services.land_risk.constants import (
     JUDGMENT_CANDIDATE,
     JUDGMENT_OBSERVED,
 )
-from app.services.land_risk.copy import compose_headline, coverage_copy
+from app.services.land_risk.copy import compose_headline, coverage_copy, season_copy
 from app.services.land_risk.evaluate import BundleInput, evaluate_bundle
 from app.services.land_risk.growth_lag import assess_growth_lag
 from app.services.land_risk.patch_replay import assess_patch_replay
@@ -291,6 +291,7 @@ class SeasonTests(unittest.TestCase):
         self.assertFalse(result["windows"][0]["crop_confirmed"])
         self.assertEqual(result["windows"][0]["start_date"], "2024-11-17")
         self.assertEqual(result["windows"][0]["end_date"], "2025-06-27")
+        self.assertEqual(result["windows"][0]["crop_label"], "小麦")
 
     def test_wheat_record_preserves_maize_plan_during_turnover(self):
         wheat = PlantingRecord(
@@ -327,6 +328,73 @@ class SeasonTests(unittest.TestCase):
         self.assertTrue(result["unconfirmed_dual"])
         self.assertTrue(result["freeze_stage_compare"])
         self.assertFalse(result["crop_confirmed"])
+        self.assertEqual(
+            [w["crop_label"] for w in result["windows"]],
+            ["夏玉米", "冬小麦"],
+        )
+
+
+    def test_short_dormancy_gap_stays_one_wheat_season_and_keeps_summer_separate(self):
+        result = attribute_seasons(
+            [],
+            optical_windows=[
+                OpticalWindow(
+                    date(2025, 11, 22), date(2026, 1, 11), peak=date(2025, 12, 7)
+                ),
+                OpticalWindow(
+                    date(2026, 1, 21), date(2026, 5, 11), peak=date(2026, 4, 3)
+                ),
+                OpticalWindow(
+                    date(2026, 7, 15), date(2026, 10, 3), peak=date(2026, 9, 10)
+                ),
+            ],
+        )
+        self.assertEqual(
+            [(w["start_date"], w["end_date"], w["crop_label"]) for w in result["windows"]],
+            [
+                ("2025-11-22", "2026-05-11", "冬小麦"),
+                ("2026-07-15", "2026-10-03", "夏玉米"),
+            ],
+        )
+        self.assertFalse(result["crop_confirmed"])
+        copy = season_copy(result, result["windows"][0])
+        self.assertIn("判断为冬小麦", copy["summary"])
+        self.assertIn("不是田间核实品种", copy["summary"])
+        self.assertNotIn("作物待确认", copy["summary"])
+
+    def test_single_season_uses_calendar_wheat_or_maize(self):
+        winter = attribute_seasons(
+            [],
+            optical_windows=[
+                OpticalWindow(
+                    date(2024, 11, 2), date(2025, 5, 26), peak=date(2025, 4, 21)
+                )
+            ],
+        )
+        self.assertEqual([w["crop_label"] for w in winter["windows"]], ["小麦"])
+        summer = attribute_seasons(
+            [],
+            optical_windows=[
+                OpticalWindow(
+                    date(2022, 6, 11), date(2022, 9, 4), peak=date(2022, 8, 5)
+                )
+            ],
+        )
+        self.assertEqual([w["crop_label"] for w in summer["windows"]], ["玉米"])
+
+    def test_plan_crop_is_not_replaced_by_fallback(self):
+        result = attribute_seasons(
+            [],
+            [PlantingRecord("棉花", date(2025, 4, 1), date(2025, 9, 1), source="plan")],
+            optical_windows=[
+                OpticalWindow(
+                    date(2025, 4, 10), date(2025, 9, 5), peak=date(2025, 7, 1)
+                )
+            ],
+        )
+        self.assertEqual(result["windows"][0]["crop_label"], "棉花")
+        self.assertEqual(result["attribution_source"], "plan")
+        self.assertFalse(result["windows"][0]["extras"].get("crop_judgment"))
 
 
 class RevisionAuditTests(unittest.TestCase):

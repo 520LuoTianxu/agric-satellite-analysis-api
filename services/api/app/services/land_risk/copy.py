@@ -136,7 +136,8 @@ def patch_replay_copy(result: dict) -> dict:
 
 
 def season_copy(attribution: dict, current: dict | None) -> dict:
-    if attribution.get("unconfirmed_dual"):
+    # 已有兜底作物名时不再用「作物待确认」盖住两季边界。
+    if attribution.get("unconfirmed_dual") and not (current or {}).get("crop_label"):
         return {
             "summary": "发现两段生长窗口，作物待确认",
             "observed_label": None,

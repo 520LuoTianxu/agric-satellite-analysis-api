@@ -31,7 +31,7 @@ from app.services.land_risk.constants import (
     RISK_GREENUP,
 )
 from app.services.land_risk.evaluate import SHANGHAI
-from app.services.land_risk.seasons import current_season
+from app.services.land_risk.seasons import apply_optical_crop_fallback, current_season
 from app.services.land_risk.crop_context import alert_is_relevant, build_crop_context
 
 
@@ -232,7 +232,7 @@ async def risk_summary(
 ) -> dict:
     await authorized_land(db, land_id, base_id)
     seasons = await _current_seasons(db, land_id)
-    season_docs = [_season_doc(row) for row in seasons]
+    season_docs = apply_optical_crop_fallback([_season_doc(row) for row in seasons])
     today = datetime.now(SHANGHAI).date()
     if season_id and season_id != "unknown":
         chosen = next((s for s in season_docs if s["season_id"] == season_id), None)
@@ -324,6 +324,20 @@ async def risk_summary(
         else False,
         "attribution_source": chosen["attribution_source"] if chosen else None,
     }
+    if attribution.get("windows"):
+        attribution = {
+            **attribution,
+            "windows": apply_optical_crop_fallback(list(attribution["windows"])),
+        }
+        if chosen:
+            chosen = next(
+                (
+                    item
+                    for item in attribution["windows"]
+                    if item["season_id"] == chosen["season_id"]
+                ),
+                chosen,
+            )
     headline = {
         "card_status": (primary or {}).get("card_status") or CARD_WAITING_INPUT,
         "card_status_label": risk_copy.card_status_label(
@@ -335,12 +349,19 @@ async def risk_summary(
         "action_label": (primary or {}).get("action_label"),
     }
     if evidence.get("headline"):
-        headline = evidence["headline"]
+        headline = dict(evidence["headline"])
     elif primary and primary.get("observed_at"):
         observed = (
             datetime.fromisoformat(primary["observed_at"]).astimezone(SHANGHAI).date()
         )
         headline["observed_label"] = f"观测 {observed.isoformat()}"
+    # 已发布的「作物待确认」摘要在读时按兜底作物名刷新，不改库存。
+    if (headline.get("summary") or "") == "发现两段生长窗口，作物待确认":
+        refreshed = risk_copy.season_copy(attribution, chosen)
+        if refreshed.get("summary") and "作物待确认" not in refreshed["summary"]:
+            headline["summary"] = refreshed["summary"]
+            headline["action_kind"] = refreshed.get("action_kind") or headline.get("action_kind")
+            headline["action_label"] = refreshed.get("action_label") or headline.get("action_label")
     history = [
         item
         for item in event_docs
