@@ -12,6 +12,7 @@ from rasterio.warp import transform as warp_xy
 from shapely.geometry import Point, box, mapping
 from shapely.ops import unary_union
 
+from agric_satellite_analysis_common.lonlat_pixels import extract_pixels
 from app.tasks import satellite_batch as batch
 from app.tasks.pipeline import compute_target_grid
 
@@ -72,13 +73,13 @@ class LandInputBatchTests(unittest.TestCase):
         self.assertEqual([land["meta"]["land_id"] for land in lands], land_ids)
 
 
-    def test_load_lands_honors_biweekly_bypass_for_excluded_base(self):
+    def test_load_lands_honors_biweekly_bypass_for_oversized_parcel(self):
         def inputs(**kwargs):
             return [
                 {
                     **remote_land(land_id),
                     "base_id": "10",
-                    "land_area_mu": 105.41,
+                    "land_area_mu": 5105.41,
                     "existing_dates": [],
                 }
                 for land_id in kwargs["land_ids"]
@@ -101,8 +102,44 @@ class LandInputBatchTests(unittest.TestCase):
         self.assertEqual([land["meta"]["land_id"] for land in allowed], ["19994"])
 
 
-
 class SharedWindowTests(unittest.TestCase):
+    def test_bootstrap_catalog_only_processes_requested_missing_dates(self):
+        requested = date(2026, 8, 3)
+        parcel = "A"
+        job = {"status": "pending", "params_json": {
+            "land_ids": [parcel], "sensor": "S2",
+            "date_from": "2026-08-01", "date_to": "2026-08-04",
+            "bootstrap_scan_dates": [requested.isoformat()],
+        }}
+        scenes = [{
+            "id": f"scene-{day}", "date": day, "cloud_cover": 0,
+            "band_hrefs": {"B04": "red", "B08": "nir"},
+            "geometry": mapping(box(109, 34, 111, 36)),
+        } for day in (date(2026, 8, 2), requested)]
+
+        def read_bands(hrefs, bounds, target_shape, target_transform, **kwargs):
+            return {key: np.ones(target_shape, dtype=np.float32) for key in hrefs}
+
+        with (
+            patch.object(batch, "get_job", return_value=job),
+            patch.object(batch, "patch_job") as progress,
+            patch.object(batch, "internal_client", return_value=nullcontext(object())),
+            patch.object(batch, "agri_satellite_batch_inputs", return_value=[
+                {**remote_land(parcel), "existing_dates": []}
+            ]),
+            patch.object(batch, "_search_s2_scenes", side_effect=[scenes, []]) as search,
+            patch.object(batch, "read_bands_windowed_parallel", side_effect=read_bands),
+            patch.object(batch, "_publish_land", return_value=True),
+            patch.object(batch, "decloud_enabled", return_value=False),
+        ):
+            result = batch.process_satellite_batch.run("job")
+            self.assertEqual(search.call_args.args[1:], (requested, requested))
+            self.assertEqual([row["date"] for row in result["published_products"]], [requested.isoformat()])
+            self.assertTrue(progress.call_args.args[1]["progress_json"]["bootstrap_catalog_complete"])
+            empty = batch.process_satellite_batch.run("job")
+            self.assertEqual(empty["status"], "completed")
+            self.assertTrue(progress.call_args.args[1]["progress_json"]["bootstrap_catalog_complete"])
+
     def test_scl_is_read_with_spectral_bands_from_remote_cog(self):
         from rasterio.transform import from_origin
 
@@ -359,8 +396,8 @@ class SharedWindowTests(unittest.TestCase):
         self.assertEqual(
             result["published_products"],
             [
-                {"land_id": "A", "date": "2026-08-01"},
-                {"land_id": "B", "date": "2026-08-01"},
+                {"land_id": "A", "date": "2026-08-01", "scene_id": "scene"},
+                {"land_id": "B", "date": "2026-08-01", "scene_id": "scene"},
             ],
         )
         self.assertEqual(result["status"], "completed")

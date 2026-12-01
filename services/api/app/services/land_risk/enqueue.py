@@ -157,7 +157,9 @@ def parse_bundle_payload(land_id: str, body: dict[str, Any]) -> BundleInput:
         ponding=_parse_ponding(body.get("ponding")),
         ponding_events=[
             item
-            for item in (_parse_ponding(raw) for raw in body.get("ponding_events") or [])
+            for item in (
+                _parse_ponding(raw) for raw in body.get("ponding_events") or []
+            )
             if item is not None
         ],
         moisture=_parse_moisture(body.get("moisture")),
@@ -167,7 +169,6 @@ def parse_bundle_payload(land_id: str, body: dict[str, Any]) -> BundleInput:
             if item is not None
         ],
     )
-
 
 
 def _parse_greenup(raw: dict[str, Any] | None) -> GreenupInput | None:
@@ -209,7 +210,9 @@ def _parse_emergence(raw: dict[str, Any] | None) -> EmergenceInput | None:
         field_median=_float(raw.get("field_median")),
         index_name=str(raw.get("index_name") or "savi"),
         patch_area_ha=_float(raw.get("patch_area_ha")),
-        patch_geojson=raw.get("patch_geojson") if isinstance(raw.get("patch_geojson"), dict) else None,
+        patch_geojson=raw.get("patch_geojson")
+        if isinstance(raw.get("patch_geojson"), dict)
+        else None,
         patch_label=raw.get("patch_label"),
         persistent=bool(raw.get("persistent")),
         obs_count=_int(raw.get("obs_count")) or 0,
@@ -341,8 +344,11 @@ def _int(value: Any) -> int | None:
         return None
 
 
-def evaluate_and_persist(session, land_id: str, body: dict[str, Any]) -> dict[str, Any]:
+def evaluate_and_persist(
+    session, land_id: str, body: dict[str, Any], *, observation_start: date | None = None,
+) -> dict[str, Any]:
     payload = parse_bundle_payload(land_id, body)
+    payload.observation_start = observation_start
     result = evaluate_bundle(payload)
     persisted = persist_bundle(session, result)
     return {**result, "persist": persisted}
@@ -354,10 +360,10 @@ def evaluate_from_envelope(
     """持久化回执后登记输入。有普通影像时只提交后台任务。"""
     from app.core.config import settings
     from app.core.database_sync import SyncSession
-    from app.services.land_risk.worker import schedule_land_risk
+    from app.services.land_risk.worker import (
+        SHANGHAI, manual_risk_windows, schedule_land_risk, schedule_manual_risk_window,
+    )
 
-    if not getattr(settings, "land_risk_eval_enabled", False):
-        return None
     while isinstance(envelope.get("apply"), dict):
         envelope = envelope["apply"]
     while isinstance(stats.get("apply"), dict):
@@ -397,6 +403,10 @@ def evaluate_from_envelope(
     )
     if not land_ids:
         return None
+    observed_at = _dt(
+        extras.get("acquired_at") or extras.get("observed_at") or result.get("date")
+    )
+    auto_eval = getattr(settings, "land_risk_eval_enabled", False)
     sensor = str(
         extras.get("sensor")
         or result.get("sensor")
@@ -423,17 +433,40 @@ def evaluate_from_envelope(
         extras.get("source_version") or result.get("source_version") or "1"
     )
     available_at = _dt(extras.get("available_at")) or datetime.now(timezone.utc)
-    observed_at = _dt(
-        extras.get("acquired_at") or extras.get("observed_at") or result.get("date")
-    )
     risk_body = extras.get("risk_observations") or envelope.get("risk_observations")
     session = SyncSession()
     try:
         queued = []
+        accepted = []
+        structured_start = None
+        structured_target = str(land_id) if isinstance(risk_body, dict) else None
+        structured_as_of = _dt(risk_body.get("as_of")) if structured_target else None
+        structured_day = structured_as_of.astimezone(SHANGHAI).date() if structured_as_of else None
+        observed_day = observed_at.astimezone(SHANGHAI).date() if observed_at else None
         for target in land_ids:
-            # 多地块入库只重算各自的数据，结构化证据只能用于报送时声明的地块。
-            if not isinstance(risk_body, dict) or target != str(land_id):
-                schedule_land_risk(session, target, datetime.now(timezone.utc))
+            has_structured = target == structured_target
+            day = structured_day if has_structured else observed_day
+            windows = [
+                (start, end) for start, end in manual_risk_windows(session, target)
+                if day is None or start <= day <= end
+            ]
+            if not auto_eval and has_structured:
+                if day is None or not windows:
+                    continue
+                structured_start = min(start for start, _ in windows)
+            sent = False
+            if not has_structured:
+                # 多日期回执不靠单个日期放宽开关，用各请求窗内的真实产品版本去重。
+                for start, end in windows:
+                    _, reason = schedule_manual_risk_window(session, target, start, end)
+                    sent = sent or reason is None
+                if auto_eval:
+                    schedule_land_risk(session, target, datetime.now(timezone.utc))
+                    sent = True
+            if not auto_eval and not has_structured and not sent:
+                continue
+            accepted.append(target)
+            if sent:
                 queued.append(target)
             register_input(
                 session,
@@ -446,12 +479,14 @@ def evaluate_from_envelope(
                 available_at=available_at,
                 payload={"sensor": sensor, "stats_keys": list(stats)[:20]},
             )
+        if not accepted:
+            return None
         published = None
-        if land_id and isinstance(risk_body, dict):
-            published = evaluate_and_persist(session, str(land_id), risk_body)
+        if structured_target in accepted:
+            published = evaluate_and_persist(session, structured_target, risk_body, observation_start=structured_start)
         session.commit()
         return {
-            "land_ids": land_ids,
+            "land_ids": accepted,
             "registered": True,
             "queued": queued,
             "published": bool(published),

@@ -210,7 +210,10 @@ def _dispatch_weather_backfill(
     land_id: str,
 ) -> dict[str, Any]:
     extras = dict(task.extras or {})
-    kwargs: dict[str, Any] = {"mq_task_id": task.task_id}
+    kwargs: dict[str, Any] = (
+        {"job_id": str(extras["job_id"])} if extras.get("bootstrap_weather_job")
+        else {"mq_task_id": task.task_id}
+    )
     days = extras.get("days") or extras.get("weather_days")
     if days is not None:
         kwargs["days"] = int(days)
@@ -219,6 +222,8 @@ def _dispatch_weather_backfill(
             kwargs[key] = str(extras[key])[:10]
     if extras.get("years") is not None:
         kwargs["years"] = int(extras["years"])
+    if extras.get("bypass_schedule_land_filter") or extras.get("allow_excluded_bases"):
+        kwargs["bypass_schedule_land_filter"] = True
     async_result = _send_task(
         "app.tasks.weather.backfill_weather_for_land",
         args=[land_id],
@@ -240,7 +245,10 @@ def _dispatch_soil_fetch(
     land_id: str,
 ) -> dict[str, Any]:
     extras = dict(task.extras or {})
-    kwargs: dict[str, Any] = {"mq_task_id": task.task_id}
+    kwargs: dict[str, Any] = (
+        {"bootstrap_http": True} if extras.get("bootstrap_soil_job")
+        else {"mq_task_id": task.task_id}
+    )
     args = [land_id]
     if extras.get("job_id"):
         args.append(str(extras["job_id"]))
@@ -292,6 +300,8 @@ def _dispatch_land_bootstrap(
             days = None
     if days is not None:
         weather_kwargs["days"] = int(days)
+    if extras.get("bypass_schedule_land_filter") or extras.get("allow_excluded_bases"):
+        weather_kwargs["bypass_schedule_land_filter"] = True
 
     weather = _send_task(
         "app.tasks.weather.backfill_weather_for_land",

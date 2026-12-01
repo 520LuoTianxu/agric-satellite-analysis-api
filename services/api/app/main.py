@@ -118,13 +118,13 @@ async def lifespan(app: FastAPI):
             run_harvest_progress_outbox(),
             name="harvest-progress-outbox",
         )
-    app.state.land_risk_worker = None
-    if settings.land_risk_eval_enabled:
-        from app.services.land_risk.worker import run_land_risk_worker
+    # worker 只消费已入队的 land_risk_jobs；自动登记仍由 land_risk_eval_enabled
+    # 控制。一键补数会在全局开关关闭时也登记任务，因此这里始终启动消费循环。
+    from app.services.land_risk.worker import run_land_risk_worker
 
-        app.state.land_risk_worker = asyncio.create_task(
-            run_land_risk_worker(), name="land-risk-outbox"
-        )
+    app.state.land_risk_worker = asyncio.create_task(
+        run_land_risk_worker(), name="land-risk-outbox"
+    )
     # 秋季出苗在下载机计算并写入官方日 JSON，API 不再跑 outbox。
     # API 进程负责从 Redis 消费下载结果，下载机只做 HTTP 入队，不参与数据库写入。
     scene_result_consumer = asyncio.create_task(

@@ -108,6 +108,10 @@ class Settings(BaseSettings):
     resend_from_email: str = "agric-satellite-analysis <noreply@openfarm.app>"
     app_url: str = "http://localhost:3000"
 
+    # 运维补数使用真实联合登录账户；配置测试网关请使用 LAND_BOOTSTRAP_AUTH_ORIGIN。
+    land_bootstrap_auth_origin: str = ""
+    land_bootstrap_operator_phones: str = "18390205173,13138866911,19118960778"
+
     # Internal download-host control plane (HTTP claim). Never expose to browsers.
     # WORK_QUEUE_MODE: legacy = MQ/Celery only; claim = work_items only;
     # dual = insert work_items AND keep MQ publish (transition).

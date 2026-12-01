@@ -1153,13 +1153,15 @@ def fetch_soil_for_land(
     self,
     land_id: str,
     job_id: str | None = None,
-    mq_task_id: str | None = None) -> dict:
+    mq_task_id: str | None = None,
+    bootstrap_http: bool = False,
+) -> dict:
     """Fetch soil data for a field and store profile + layers + summary.
 
     When ``mq_task_id`` is set (CloudAMQP soil_fetch), publish ResultMessage
     on terminal success/failure paths.
     """
-    http_only_early = _soil_http_only()
+    http_only_early = bootstrap_http or _soil_http_only()
     session = None if http_only_early else _get_db_session()
     job: Job | None = None
 
@@ -1190,6 +1192,8 @@ def fetch_soil_for_land(
                 mq_task_id=mq_task_id,
                 error=str(e))
 
+    from agric_satellite_analysis_common.internal_api import patch_job
+
     try:
         http_only = http_only_early
         # Load optional job for progress tracking
@@ -1199,6 +1203,8 @@ def fetch_soil_for_land(
                 job.status = "running"
                 job.started_at = datetime.now(timezone.utc)
                 session.commit()
+        elif job_id and bootstrap_http:
+            patch_job(job_id, {"status": "running", "touch_started": True})
         elif job_id and http_only:
             try:
                 from app.core.job_http import update_job_record
@@ -1217,6 +1223,8 @@ def fetch_soil_for_land(
             land_id, session=None if http_only else session
         )
         if coords is None:
+            if bootstrap_http:
+                raise RuntimeError("API 未返回可用地块边界")
             logger.error("soil_field_not_found", land_id=land_id)
             if job:
                 job.status = "failed"
@@ -1252,6 +1260,8 @@ def fetch_soil_for_land(
             converted = _convert_soilgrids_units(raw_data)
 
         if not converted:
+            if bootstrap_http:
+                raise RuntimeError("土壤数据源没有返回有效指标")
             logger.warning("soil_no_data", land_id=land_id, source=source)
             if job:
                 job.status = "failed"
@@ -1308,15 +1318,21 @@ def fetch_soil_for_land(
             try:
                 from agric_satellite_analysis_common.internal_api import apply_results, http_writes_enabled
 
-                if http_writes_enabled():
-                    apply_results(_json_safe(soil_payload))
+                if bootstrap_http or http_writes_enabled():
+                    receipt = apply_results(_json_safe(soil_payload))
+                    if bootstrap_http and not receipt.get("ok"):
+                        raise RuntimeError("API 未确认土壤结果入库")
             except Exception as e:
+                if bootstrap_http:
+                    raise
                 logger.warning(
                     "soil_http_apply_failed", land_id=land_id, error=str(e)
                 )
                 _publish_soil_mq("failed", error=str(e)[:500])
                 return {"status": "error", "message": str(e)}
-            if job_id:
+            if job_id and bootstrap_http:
+                patch_job(job_id, {"status": "succeeded", "touch_finished": True})
+            elif job_id:
                 try:
                     from app.core.job_http import update_job_record
 
@@ -1552,6 +1568,13 @@ def fetch_soil_for_land(
                     session.commit()
             except Exception:
                 pass
+        elif job_id and bootstrap_http:
+            # Celery 仍会重试时保留在途状态，避免同一剖面再次派发。
+            if self.request.retries >= self.max_retries:
+                try:
+                    patch_job(job_id, {"status": "failed", "touch_finished": True, "error": str(exc)[:500]})
+                except Exception:
+                    logger.exception("bootstrap_soil_job_status_failed", job_id=job_id)
         elif job_id:
             try:
                 from app.core.job_http import update_job_record

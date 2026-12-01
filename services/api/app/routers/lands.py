@@ -50,6 +50,7 @@ from app.core.request_body import (
 )
 from app.core.rate_limit import limiter
 from app.middleware.auth import OrgContext, require_roles
+from app.middleware.land_bootstrap_auth import LandBootstrapScope
 from app.models.tables import (
     AuditEvent,
     Alert,
@@ -60,6 +61,10 @@ from app.models.tables import (
     WeatherDaily,
 )
 from app.schemas.common import PaginatedResponse
+from app.schemas.data_bootstrap import (
+    LandDataBootstrapRequest,
+    LandDataBootstrapResponse,
+)
 from app.schemas.farm import (
     BackfillIndicesRequest,
     BackfillIndicesResponse,
@@ -70,6 +75,11 @@ from app.schemas.farm import (
     LandParcelOut,
     LandParcelUpdate,
 )
+from app.services.land_data_bootstrap import (
+    bootstrap_land_data,
+    resolve_bootstrap_window,
+)
+from app.services.work_items import work_queue_mode
 from app.services.mysql_land_sync import sync_selected_lands
 
 router = APIRouter()
@@ -799,6 +809,57 @@ async def _wave_start_for_land(db: AsyncSession, land_id: str):
     if sentinel is not None:
         return sentinel.created_at, sentinel
     return datetime.now(timezone.utc) - timedelta(hours=_BACKFILL_WAVE_FALLBACK_HOURS), None
+
+
+@router.get("/lands/data-bootstrap/search", response_model=PaginatedResponse[LandParcelOut])
+async def search_bootstrap_lands(
+    scope: LandBootstrapScope,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    q: str = Query(..., min_length=1, max_length=80),
+):
+    """仅返回当前运维账号能下发任务的地块。"""
+    rows = (await db.scalars(
+        select(LandParcel).where(
+            LandParcel.deleted_at.is_(None),
+            LandParcel.base_id.in_(scope),
+            LandParcel.land_id.ilike(f"%{q.strip()}%") | LandParcel.land_name.ilike(f"%{q.strip()}%"),
+        )
+        .order_by((LandParcel.land_id == q.strip()).desc(), LandParcel.land_id)
+        .limit(20)
+    )).all()
+    return PaginatedResponse(items=[_land_to_out(row) for row in rows], total=len(rows), limit=20, offset=0)
+
+
+@router.post(
+    "/lands/{land_id}/data-bootstrap",
+    response_model=LandDataBootstrapResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+@limiter.limit("5/minute")
+async def bootstrap_land_data_endpoint(
+    request: Request,
+    land_id: str,
+    body: LandDataBootstrapRequest,
+    scope: LandBootstrapScope,
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
+    """原子登记补数任务，下载机在 API 提交后领取。"""
+    try:
+        start, end = resolve_bootstrap_window(body.start, body.end)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if work_queue_mode() != "claim":
+        raise HTTPException(status_code=503, detail="下载机领取队列尚未启用")
+    # 同一地块的两次提交串行登记，后一次能看到前一次已提交的工单。
+    land = await db.scalar(
+        select(LandParcel).where(
+            LandParcel.land_id == land_id, LandParcel.deleted_at.is_(None),
+            LandParcel.base_id.in_(scope),
+        ).with_for_update()
+    )
+    if land is None:
+        raise HTTPException(status_code=404, detail="地块不存在")
+    return await bootstrap_land_data(db, land, start=start, end=end)
 
 
 @router.post(

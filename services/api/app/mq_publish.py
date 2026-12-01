@@ -59,6 +59,8 @@ def _fallback_celery(
                 kwargs[key] = str(extras[key])[:10]
         if extras.get("years") is not None:
             kwargs["years"] = int(extras["years"])
+        if extras.get("bypass_schedule_land_filter") or extras.get("allow_excluded_bases"):
+            kwargs["bypass_schedule_land_filter"] = True
         dispatch(
             "app.tasks.weather.backfill_weather_for_land", args=[land_id], kwargs=kwargs
         )
@@ -97,6 +99,8 @@ def _fallback_celery(
             weather_kwargs["years"] = int(extras["years"])
         if not extras.get("date_from") and extras.get("years") is None:
             weather_kwargs["days"] = max(int(extras.get("months") or 24) * 30, 1)
+        if extras.get("bypass_schedule_land_filter") or extras.get("allow_excluded_bases"):
+            weather_kwargs["bypass_schedule_land_filter"] = True
         dispatch(
             "app.tasks.weather.backfill_weather_for_land",
             args=[land_id],
@@ -127,6 +131,8 @@ def _fallback_celery(
                 weather_kwargs[key] = str(extras[key])[:10]
         if extras.get("years") is not None:
             weather_kwargs["years"] = int(extras["years"])
+        if extras.get("bypass_schedule_land_filter") or extras.get("allow_excluded_bases"):
+            weather_kwargs["bypass_schedule_land_filter"] = True
         weather_result = dispatch(
             "app.tasks.weather.backfill_weather_for_land",
             args=[land_id],

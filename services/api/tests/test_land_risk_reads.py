@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
@@ -53,16 +53,21 @@ class RolloutTests(unittest.TestCase):
         app = FastAPI()
         app.include_router(internal_land_risk_router)
         app.dependency_overrides[require_internal_token] = lambda: None
+        session = MagicMock()
         with (
             patch.object(settings, "land_risk_eval_enabled", False),
+            patch("app.routers.internal_land_risk.SyncSession", return_value=session) as db_factory,
             patch(
-                "app.routers.internal_land_risk.SyncSession", side_effect=AssertionError
+                "app.routers.internal_land_risk.evaluate_and_persist",
+                side_effect=AssertionError("must not evaluate without a request"),
             ),
             TestClient(app) as client,
         ):
             reply = client.post("/internal/land-risk/evaluate", json={"land_id": "A"})
             self.assertEqual(reply.status_code, 503)
             self.assertEqual(reply.json()["detail"], "LAND_RISK_EVAL_DISABLED")
+            db_factory.assert_not_called()
+            session.commit.assert_not_called()
 
 
 class RiskAuthTests(unittest.IsolatedAsyncioTestCase):
