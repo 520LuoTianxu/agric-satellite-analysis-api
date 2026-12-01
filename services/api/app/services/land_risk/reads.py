@@ -40,6 +40,39 @@ from app.services.land_risk.crop_context import alert_is_relevant, build_crop_co
 
 
 
+def _season_brief(doc: dict | None) -> dict | None:
+    if not doc:
+        return None
+    return {
+        "season_id": doc.get("season_id"),
+        "start_date": doc.get("start_date"),
+        "end_date": doc.get("end_date"),
+        "crop_label": doc.get("crop_label"),
+        "crop_confirmed": doc.get("crop_confirmed"),
+    }
+
+
+def _attach_season(items: list[dict], seasons: list[dict]) -> list[dict]:
+    by_id = {item["season_id"]: item for item in seasons if item.get("season_id")}
+    for item in items:
+        brief = _season_brief(by_id.get(item.get("season_id")))
+        if brief:
+            item["season"] = brief
+    return items
+
+
+def _event_observed_sort_key(item: dict):
+    raw = item.get("observed_at") or item.get("as_of") or item.get("first_observed_at")
+    if not raw:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    try:
+        value = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value
+
 def _season_doc(row: LandRiskSeasonSnapshot) -> dict:
     extras = {}
     note = None
@@ -271,6 +304,7 @@ async def risk_summary(
                 .isoformat()
                 > previous_end
             ]
+    event_docs = _attach_season(event_docs, season_docs)
     primary = _pick_primary(event_docs)
     evidence = (primary or {}).get("evidence") or {}
     if "scenes" in evidence:
@@ -462,12 +496,21 @@ async def risk_history(
     ).scalar_one()
     rows = (
         await db.execute(
-            stmt.order_by(LandRiskEvent.updated_at.desc(), LandRiskEvent.id)
+            stmt.order_by(
+                LandRiskRevision.observed_at.desc().nulls_last(),
+                LandRiskRevision.as_of.desc(),
+                LandRiskEvent.id,
+            )
             .offset(offset)
             .limit(limit)
         )
     ).scalars()
     items = [_event_out(event, await _revision(db, event)) for event in rows]
+    season_docs = apply_optical_crop_fallback(
+        [_season_doc(row) for row in await _current_seasons(db, land_id)]
+    )
+    items = _attach_season(items, season_docs)
+    items.sort(key=_event_observed_sort_key, reverse=True)
 
     comparable = sum(
         1

@@ -63,6 +63,22 @@ _PIXELS_SQL = text("""
     WHERE land_id = :land AND sensor = 'S2' AND date BETWEEN :start AND :end
       AND ingested_at <= :known_at AND (acquired_at IS NULL OR acquired_at <= :as_of)
 """)
+_S1_SQL = text("""
+    SELECT date, scene_id, acquired_at, ingested_at, pixel_data,
+           pixel_data->>'relative_orbit' AS relative_orbit,
+           pixel_data->>'stac_item_id' AS acquisition_id
+    FROM agric_satellite.parcel_scene_products
+    WHERE land_id = :land AND sensor = 'S1' AND date BETWEEN :start AND :end
+      AND ingested_at <= :known_at AND (acquired_at IS NULL OR acquired_at <= :as_of)
+    ORDER BY date, scene_id
+""")
+_WEATHER_SQL = text("""
+    SELECT date, precipitation_sum, et0_fao_mm, wind_speed_10m_max,
+           created_at, updated_at
+    FROM agric_satellite.weather_daily
+    WHERE land_id = :land AND date BETWEEN :start AND :end
+    ORDER BY date
+""")
 
 
 def schedule_land_risk(session: Session, land_id: str, now: datetime) -> None:
@@ -281,9 +297,11 @@ def load_stored_bundle(
     else:
         end = as_of.astimezone(SHANGHAI).date()
         start = end - timedelta(days=_HISTORY_DAYS)
+    # 指纹和历史对照需要跨季像元；评估切片仍由 observation_start 限制。
+    query_start = min(start, end - timedelta(days=_HISTORY_DAYS))
     query = {
         "land": land.land_id,
-        "start": start,
+        "start": query_start,
         "end": end,
         "as_of": as_of,
         "known_at": known_at,
@@ -316,20 +334,37 @@ def load_stored_bundle(
             end - timedelta(days=_RECENT_DAYS),
             datetime.fromisoformat(active["start_date"]).date() if active else start,
         )
+    # 一期斑块与二期积水/水分/指纹需要更长的像元历史，不能只读近 90 天。
+    pixel_start = min(query["start"], end - timedelta(days=_HISTORY_DAYS))
+    pixel_query = {**query, "start": pixel_start}
     meta = {
         (row["date"], row["scene_id"]): row
         for row in rows
-        if row["date"] >= query["start"]
+        if row["date"] >= pixel_start
     }
     observations, quality = [], []
-    result = session.execute(_PIXELS_SQL.execution_options(yield_per=1), query)
+    s2_scenes = []
+    result = session.execute(_PIXELS_SQL.execution_options(yield_per=1), pixel_query)
     for row in result.mappings():
         scene = meta.get((row["date"], row["scene_id"]))
         if scene:
             observation, item = _scene_observation(scene, row["pixel_data"], as_of)
             observations.append(observation)
             quality.append(item)
-    return BundleInput(
+            s2_scenes.append(
+                {
+                    "date": row["date"],
+                    "scene_id": row["scene_id"],
+                    "pixel_data": row["pixel_data"],
+                    "acquired_at": scene.get("acquired_at"),
+                    "ingested_at": scene.get("ingested_at"),
+                    "source": scene.get("source"),
+                    "qualified": observation.qualified,
+                }
+            )
+    s1_scenes = [dict(row) for row in session.execute(_S1_SQL, pixel_query).mappings()]
+    weather = [dict(row) for row in session.execute(_WEATHER_SQL, pixel_query).mappings()]
+    bundle = BundleInput(
         land.land_id,
         as_of,
         observations=observations,
@@ -339,6 +374,11 @@ def load_stored_bundle(
         optical_windows=optical,
         availability_cutoff=known_at if window else None,
         observation_start=window[0] if window else None,
+    )
+    from app.services.land_risk.stored_observations import enrich_bundle_from_products
+
+    return enrich_bundle_from_products(
+        bundle, s2_scenes=s2_scenes, s1_scenes=s1_scenes, weather=weather
     )
 
 

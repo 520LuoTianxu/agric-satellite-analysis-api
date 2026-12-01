@@ -349,6 +349,21 @@ def evaluate_and_persist(
 ) -> dict[str, Any]:
     payload = parse_bundle_payload(land_id, body)
     payload.observation_start = observation_start
+    from app.models.tables import LandParcel
+    from app.services.land_risk.stored_observations import merge_stored_bundle
+    from app.services.land_risk.worker import SHANGHAI, load_stored_bundle
+
+    land = session.get(LandParcel, land_id)
+    if land is not None and land.deleted_at is None:
+        end = payload.as_of
+        window = None
+        if observation_start is not None:
+            end_day = end.astimezone(SHANGHAI).date() if getattr(end, "tzinfo", None) else end.date()
+            window = (observation_start, end_day)
+        stored = load_stored_bundle(session, land, payload.as_of, window=window)
+        payload = merge_stored_bundle(payload, stored)
+        if payload.observation_start is None:
+            payload.observation_start = observation_start
     result = evaluate_bundle(payload)
     persisted = persist_bundle(session, result)
     return {**result, "persist": persisted}
