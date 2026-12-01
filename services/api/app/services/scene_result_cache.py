@@ -417,6 +417,20 @@ async def consume_cached_scene_results(redis_client: Any | None = None) -> None:
                             result_id=result_id,
                             error=str(alert_exc),
                         )
+                    try:
+                        from app.services.land_risk.enqueue import evaluate_from_envelope
+
+                        await asyncio.to_thread(
+                            evaluate_from_envelope,
+                            envelope,
+                            stats,
+                        )
+                    except Exception as risk_exc:
+                        logger.exception(
+                            "satellite_scene_land_risk_evaluation_failed",
+                            result_id=result_id,
+                            error=str(risk_exc),
+                        )
                     # 收获占比只入队不计算，outbox 后台合并重算，不拖慢结果消费。
                     from app.services.harvest_progress import (
                         enqueue_from_scene_result,

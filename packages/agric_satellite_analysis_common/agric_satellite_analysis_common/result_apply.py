@@ -1330,6 +1330,7 @@ def apply_result_envelope(envelope: dict[str, Any]) -> dict[str, Any]:
         status = "failed"
 
     stats: dict[str, Any] = {}
+    scene_land_ids: set[str] = set()
 
     # 直接业务对象无需再解包，按其kind分发后即可结束本次处理。
     if envelope.get("kind") in (
@@ -1350,6 +1351,8 @@ def apply_result_envelope(envelope: dict[str, Any]) -> dict[str, Any]:
         for obj in scenes:
             if _is_lonlat_scene_product(obj):
                 apply_parcel_scene_product(obj)
+                if obj.get("land_id"):
+                    scene_land_ids.add(str(obj["land_id"]))
                 n += 1
         if n:
             stats["scene_upserts"] = n
@@ -1379,6 +1382,11 @@ def apply_result_envelope(envelope: dict[str, Any]) -> dict[str, Any]:
             stats["oss"]["permanent_rejections"] = permanent_rejections
         if scene_n:
             stats["scene_upserts"] = stats.get("scene_upserts", 0) + scene_n
+            # 外层回执可能没有地块 ID，保留已经成功写入的场景归属供后台计算。
+            scene_land_ids.update(
+                str(item["land_id"]) for item in downloaded.values()
+                if _is_lonlat_scene_product(item) and item.get("land_id")
+            )
         if weather_n:
             stats["weather_upserts"] = weather_n
 
@@ -1403,6 +1411,9 @@ def apply_result_envelope(envelope: dict[str, Any]) -> dict[str, Any]:
         ):
             inline = {**inline, "error": envelope.get("error")}
         stats["domain"] = _apply_domain_from_payload(inline, status=status)
+
+    if scene_land_ids:
+        stats["scene_land_ids"] = sorted(scene_land_ids)
 
     if not stats:
         # 仅包含派发凭证的消息不是业务结果，不能误当作入库失败或成功回执。

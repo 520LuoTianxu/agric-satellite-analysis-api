@@ -50,6 +50,9 @@ def _with_display_columns(stmt):
 
 def _alert_out(row) -> AlertOut:
     alert, land_name, farm_id, farm_name, read_at = row
+    params = alert.rule_params_json if isinstance(alert.rule_params_json, dict) else {}
+    season_id = params.get("season_id")
+    risk_id = params.get("risk_id")
     return AlertOut.model_validate(alert).model_copy(
         update={
             "land_name": land_name,
@@ -57,6 +60,8 @@ def _alert_out(row) -> AlertOut:
             "farm_name": farm_name,
             "read_at": read_at,
             "is_read": read_at is not None,
+            "season_id": str(season_id) if season_id else None,
+            "risk_id": str(risk_id) if risk_id else None,
         }
     )
 

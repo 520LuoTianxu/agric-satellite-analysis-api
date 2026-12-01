@@ -135,6 +135,9 @@ class AlertOut(BaseModel):
     land_name: str | None = None
     farm_id: str | None = None
     farm_name: str | None = None
+    # 风险事件深链，来自 rule_params_json，不是 alerts 表新列。
+    season_id: str | None = None
+    risk_id: str | None = None
 
     model_config = {"from_attributes": True}
 

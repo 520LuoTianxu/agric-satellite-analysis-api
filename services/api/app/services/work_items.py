@@ -600,6 +600,20 @@ async def complete_work_item(
                     work_id=str(work_id),
                     error=str(alert_exc),
                 )
+            try:
+                from app.services.land_risk.enqueue import evaluate_from_envelope
+
+                await asyncio.to_thread(
+                    evaluate_from_envelope,
+                    result_dict,
+                    apply_stats,
+                )
+            except Exception as risk_exc:
+                logger.exception(
+                    "work_item_land_risk_evaluation_failed",
+                    work_id=str(work_id),
+                    error=str(risk_exc),
+                )
             # Stash apply stats only when something ran (avoid noise on ack payloads)
             if isinstance(apply_stats, dict) and not apply_stats.get("skipped"):
                 merged = dict(result_dict)
