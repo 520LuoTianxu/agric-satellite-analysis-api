@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -53,12 +54,42 @@ async def evaluate_submitted(
             if requested_as_of is not None:
                 day = requested_as_of.astimezone(SHANGHAI).date()
                 observation_start = min(
-                    (start for start, end in manual_risk_windows(session, land_id) if start <= day <= end),
+                    (
+                        start
+                        for start, end in manual_risk_windows(session, land_id)
+                        if start <= day <= end
+                    ),
                     default=None,
                 )
                 if observation_start is None:
                     raise HTTPException(503, "LAND_RISK_EVAL_DISABLED")
-            result = evaluate_and_persist(session, land_id, body.payload, observation_start=observation_start)
+            result = evaluate_and_persist(
+                session, land_id, body.payload, observation_start=observation_start
+            )
+            # 已有产品按季回放历史季与当前截面，不因这次单截面落库而跳过未发布的季。
+            from app.models.tables import LandParcel
+            from app.services.land_risk.season_replay import (
+                authorized_replay_window,
+                replay_seasons_from_stored,
+            )
+            from app.services.land_risk.worker import _HISTORY_DAYS
+
+            land = session.get(LandParcel, land_id)
+            if land is not None and land.deleted_at is None:
+                now = datetime.now(timezone.utc)
+                authorized = manual_risk_windows(session, land_id)
+                # 开关关闭时只回放已授权的补数窗；未授权则跳过按季回放。
+                if settings.land_risk_eval_enabled or authorized:
+                    window = authorized_replay_window(
+                        session,
+                        land_id,
+                        now.astimezone(SHANGHAI).date(),
+                        history_days=_HISTORY_DAYS,
+                    )
+                    replay = replay_seasons_from_stored(
+                        session, land, now, window=window
+                    )
+                    result = {**result, "season_replay": replay}
             session.commit()
             return result
         except HTTPException:
@@ -81,5 +112,9 @@ async def evaluate_submitted(
         ok=True,
         land_id=body.land_id,
         season_id=result.get("season_id"),
-        event_count=len(result.get("events") or []),
+        event_count=len(result.get("events") or [])
+        + sum(
+            item.get("event_count") or 0
+            for item in (result.get("season_replay") or {}).get("published") or []
+        ),
     )
