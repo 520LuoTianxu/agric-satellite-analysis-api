@@ -23,7 +23,7 @@ from app.core.logging import logger
 from app.models.land_risk import LandRiskJob
 from app.models.tables import Job, LandParcel
 from app.services.land_risk.constants import (
-    ALGORITHM_VERSION,
+    ALGORITHM_VERSION_PHASE1,
     CAP_BUNDLE,
     SOURCE_S2_CLEAR,
     SOURCE_S2_DECLOUD,
@@ -70,7 +70,7 @@ def schedule_land_risk(session: Session, land_id: str, now: datetime) -> None:
     stmt = insert(LandRiskJob).values(
         land_id=land_id,
         capability=CAP_BUNDLE,
-        algorithm_version=ALGORITHM_VERSION,
+        algorithm_version=ALGORITHM_VERSION_PHASE1,
         input_signature=_RECOMPUTE_KEY,
         status="pending",
         available_at=now,
@@ -252,7 +252,7 @@ def drain_land_risk_once() -> bool:
             select(LandRiskJob)
             .where(
                 LandRiskJob.input_signature == _RECOMPUTE_KEY,
-                LandRiskJob.algorithm_version == ALGORITHM_VERSION,
+                LandRiskJob.algorithm_version == ALGORITHM_VERSION_PHASE1,
                 LandRiskJob.status == "pending",
                 LandRiskJob.available_at <= now,
             )
