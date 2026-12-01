@@ -27,6 +27,17 @@ class FakeDB:
 
 
 class RolloutTests(unittest.TestCase):
+    def test_land_risk_flag_code_defaults_are_enabled(self):
+        from app.core.config import Settings
+
+        for name in (
+            "land_risk_read_enabled",
+            "land_risk_eval_enabled",
+            "land_risk_alert_projection_enabled",
+        ):
+            with self.subTest(name=name):
+                self.assertIs(Settings.model_fields[name].default, True)
+
     def test_disabled_read_routes_do_not_open_database_before_migration(self):
         app = FastAPI()
         app.include_router(land_risk_router)
@@ -35,12 +46,14 @@ class RolloutTests(unittest.TestCase):
             raise AssertionError("closed feature must not open a database session")
 
         app.dependency_overrides[get_db] = no_db
+        # 显式关闭时仍返回 503，不依赖代码默认值。
         with (
             patch.object(settings, "land_risk_read_enabled", False),
             TestClient(app) as client,
         ):
             for path in (
                 "/lands/A/risk-summary",
+                "/lands/A/risk-alerts",
                 "/lands/A/risk-history",
                 "/lands/A/risks/event",
             ):
@@ -48,6 +61,36 @@ class RolloutTests(unittest.TestCase):
                     reply = client.get(path, headers={"Hr-Base-Id": "38"})
                     self.assertEqual(reply.status_code, 503)
                     self.assertEqual(reply.json()["detail"], "LAND_RISK_READ_DISABLED")
+
+    def test_default_enabled_read_routes_pass_the_feature_flag(self):
+        app = FastAPI()
+        app.include_router(land_risk_router)
+
+        async def fake_db():
+            return object()
+
+        async def fake_ctx():
+            return SimpleNamespace(base_id="38", user_id=None)
+
+        app.dependency_overrides[get_db] = fake_db
+        app.dependency_overrides[get_risk_context] = fake_ctx
+        with (
+            patch("app.routers.land_risk.risk_summary", new=AsyncMock(return_value={"ok": True})),
+            patch("app.routers.land_risk.risk_alerts", new=AsyncMock(return_value={"items": []})),
+            patch("app.routers.land_risk.risk_history", new=AsyncMock(return_value={"items": []})),
+            patch("app.routers.land_risk.risk_detail", new=AsyncMock(return_value={"ok": True})),
+            TestClient(app) as client,
+        ):
+            for path in (
+                "/lands/A/risk-summary",
+                "/lands/A/risk-alerts",
+                "/lands/A/risk-history",
+                "/lands/A/risks/event",
+            ):
+                with self.subTest(path=path):
+                    reply = client.get(path, headers={"Hr-Base-Id": "38"})
+                    self.assertNotEqual(reply.json().get("detail"), "LAND_RISK_READ_DISABLED")
+                    self.assertEqual(reply.status_code, 200)
 
     def test_disabled_internal_evaluation_does_not_open_database(self):
         app = FastAPI()
@@ -68,6 +111,26 @@ class RolloutTests(unittest.TestCase):
             self.assertEqual(reply.json()["detail"], "LAND_RISK_EVAL_DISABLED")
             db_factory.assert_not_called()
             session.commit.assert_not_called()
+
+    def test_default_enabled_internal_evaluation_enters_handler(self):
+        app = FastAPI()
+        app.include_router(internal_land_risk_router)
+        app.dependency_overrides[require_internal_token] = lambda: None
+        session = MagicMock()
+        with (
+            patch("app.routers.internal_land_risk.SyncSession", return_value=session) as db_factory,
+            patch(
+                "app.routers.internal_land_risk.evaluate_and_persist",
+                return_value={"season_id": "s1", "events": [1]},
+            ) as publish,
+            TestClient(app) as client,
+        ):
+            reply = client.post("/internal/land-risk/evaluate", json={"land_id": "A"})
+            self.assertNotEqual(reply.json().get("detail"), "LAND_RISK_EVAL_DISABLED")
+            self.assertEqual(reply.status_code, 200)
+            db_factory.assert_called()
+            publish.assert_called_once()
+            session.commit.assert_called_once()
 
 
 class RiskAuthTests(unittest.IsolatedAsyncioTestCase):

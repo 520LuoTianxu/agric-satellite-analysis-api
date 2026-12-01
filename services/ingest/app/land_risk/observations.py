@@ -2,7 +2,7 @@
 
 完整像元管线（缺绿斑掩膜、稳定低位区 n/N、明水范围、倒伏差分）尚未接好。
 本模块只转发调用方已经给出的结构化字段，不编造面积、产量或受灾范围。
-开关默认关闭：未打开时不改 extras。
+开关默认打开；显式关闭时不改 extras。
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ def land_risk_submit_enabled() -> bool:
     try:
         from app.core.config import settings
 
-        return bool(getattr(settings, "land_risk_submit_enabled", False))
+        return bool(getattr(settings, "land_risk_submit_enabled", True))
     except Exception:
         return False
 
@@ -53,7 +53,7 @@ def build_risk_observations(source: dict[str, Any] | None) -> dict[str, Any] | N
 
 
 def attach_risk_observations(extras: dict[str, Any] | None, *, enabled: bool | None = None) -> dict[str, Any]:
-    """在下载机结果 extras 上附带风险观测。默认关闭，避免尚未就绪的像元结论被报送。"""
+    """在下载机结果 extras 上附带风险观测。默认打开，可用环境变量显式关闭。"""
     out = dict(extras or {})
     if enabled is None:
         enabled = land_risk_submit_enabled()
