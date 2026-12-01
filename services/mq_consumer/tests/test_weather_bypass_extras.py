@@ -60,6 +60,28 @@ class WeatherBypassExtrasTests(unittest.TestCase):
         kwargs = send.call_args.kwargs["kwargs"]
         self.assertNotIn("bypass_schedule_land_filter", kwargs)
 
+    def test_claimed_bootstrap_weather_carries_internal_job_id(self):
+        with patch.object(
+            handler_mod, "_send_task", return_value=SimpleNamespace(id="celery-3")
+        ) as send:
+            handler_mod._dispatch_weather_backfill(
+                TaskMessage(
+                    task_id="work-task",
+                    type="weather_backfill",
+                    land_id="33118",
+                    extras={
+                        "bootstrap_weather_job": True,
+                        "job_id": "bootstrap-job",
+                        "date_from": "2024-03-01",
+                        "date_to": "2024-03-01",
+                    },
+                ),
+                "33118",
+            )
+        kwargs = send.call_args.kwargs["kwargs"]
+        self.assertEqual(kwargs["job_id"], "bootstrap-job")
+        self.assertNotIn("mq_task_id", kwargs)
+
 
 if __name__ == "__main__":
     unittest.main()

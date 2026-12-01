@@ -56,11 +56,7 @@ class RolloutTests(unittest.TestCase):
         session = MagicMock()
         with (
             patch.object(settings, "land_risk_eval_enabled", False),
-            patch(
-                "app.routers.internal_land_risk.has_manual_risk_request",
-                return_value=False,
-            ),
-            patch("app.routers.internal_land_risk.SyncSession", return_value=session),
+            patch("app.routers.internal_land_risk.SyncSession", return_value=session) as db_factory,
             patch(
                 "app.routers.internal_land_risk.evaluate_and_persist",
                 side_effect=AssertionError("must not evaluate without a request"),
@@ -70,6 +66,7 @@ class RolloutTests(unittest.TestCase):
             reply = client.post("/internal/land-risk/evaluate", json={"land_id": "A"})
             self.assertEqual(reply.status_code, 503)
             self.assertEqual(reply.json()["detail"], "LAND_RISK_EVAL_DISABLED")
+            db_factory.assert_not_called()
             session.commit.assert_not_called()
 
 

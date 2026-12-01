@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 import httpx
 import structlog
@@ -423,6 +424,7 @@ def fetch_weather_for_land(
     date_from: str | date | None = None,
     date_to: str | date | None = None,
     bypass_schedule_land_filter: bool = False,
+    bootstrap_http: bool = False,
 ) -> dict:
     """Fetch weather data from Open-Meteo for a single land parcel.
 
@@ -446,7 +448,7 @@ def fetch_weather_for_land(
 
     from app.models.tables import WeatherDaily
 
-    http_only = _http_only_weather()
+    http_only = bootstrap_http or _http_only_weather()
     session = None if http_only else _get_db_session()
     try:
         if http_only:
@@ -489,7 +491,7 @@ def fetch_weather_for_land(
             return {"land_id": land_id, "rows_upserted": 0, "status": "skipped"}
         lat, lon = coords
 
-        today = date.today()
+        today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
         if backfill_days > 0 or date_from is not None or date_to is not None:
             # 遥感任务传入的日期窗口优先级最高；统一裁剪到昨天，避免把当天
             # 的预报误当成已归档实况，同时保留前端当天预报查询能力。
@@ -703,10 +705,10 @@ def fetch_weather_for_land(
             try:
                 from agric_satellite_analysis_common.internal_api import apply_results, http_writes_enabled
 
-                if http_writes_enabled() and pending_records:
-                    apply_results(
-                        _rows_to_weather_payload(land_id, pending_records)
-                    )
+                if pending_records and (bootstrap_http or http_writes_enabled()):
+                    receipt = apply_results(_rows_to_weather_payload(land_id, pending_records))
+                    if bootstrap_http and not receipt.get("ok"):
+                        raise RuntimeError("API 未确认天气结果入库")
             except Exception as e:
                 logger.warning(
                     "weather_http_apply_inline_failed",
@@ -1058,6 +1060,7 @@ def backfill_weather_for_land(
     years: int | None = None,
     mq_task_id: str | None = None,
     bypass_schedule_land_filter: bool = False,
+    job_id: str | None = None,
 ) -> dict:
     """Trigger a historical weather backfill for one land parcel.
 
@@ -1065,6 +1068,7 @@ def backfill_weather_for_land(
     When ``mq_task_id`` is set, publish a ResultMessage on completion.
     """
     window = resolve_historical_weather_window(
+        today=datetime.now(ZoneInfo("Asia/Shanghai")).date(),
         days=days or settings.weather_backfill_days,
         years=years,
         date_from=date_from,
@@ -1078,14 +1082,27 @@ def backfill_weather_for_land(
         date_from=window.start.isoformat(),
         date_to=window.end.isoformat(),
         mq_task_id=mq_task_id)
+    from agric_satellite_analysis_common.internal_api import patch_job
+
     try:
+        if job_id:
+            # 一键补数的子 Job 使用下载机 HTTP 回执更新，失败后才能再次补该缺口。
+            patch_job(job_id, {"status": "running", "touch_started": True})
         result = fetch_weather_for_land(
             land_id,
             backfill_days=backfill,
             date_from=window.start,
             date_to=window.end,
             bypass_schedule_land_filter=bypass_schedule_land_filter,
+            bootstrap_http=job_id is not None,
         )
+        if job_id:
+            success = isinstance(result, dict) and int(result.get("rows_upserted") or 0) > 0
+            patch_job(job_id, {
+                "status": "completed" if success else "failed",
+                "touch_finished": True,
+                "error": None if success else "天气回填没有入库有效资料",
+            })
         if mq_task_id:
             try:
                 from agric_satellite_analysis_common.mq_results import publish_task_result
@@ -1173,6 +1190,11 @@ def backfill_weather_for_land(
                     error=str(e))
         return result
     except Exception as e:
+        if job_id:
+            try:
+                patch_job(job_id, {"status": "failed", "touch_finished": True, "error": str(e)[:500]})
+            except Exception:
+                logger.exception("bootstrap_weather_job_status_failed", job_id=job_id)
         if mq_task_id:
             try:
                 from agric_satellite_analysis_common.mq_results import publish_task_result

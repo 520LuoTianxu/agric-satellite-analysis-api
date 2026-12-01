@@ -16,7 +16,7 @@ class LandDataBootstrapRequest(BaseModel):
 
 
 class DataBootstrapSideResult(BaseModel):
-    status: Literal["queued", "skipped"]
+    status: Literal["queued", "skipped", "failed"]
     reason: str | None = None
     job_ids: list[str] = Field(default_factory=list)
     work_item_ids: list[str] = Field(default_factory=list)

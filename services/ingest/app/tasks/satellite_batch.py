@@ -1633,6 +1633,10 @@ def process_satellite_batch(
             date.fromisoformat(params["date_from"]),
             date.fromisoformat(params["date_to"]),
         )
+        scan_dates = {date.fromisoformat(day) for day in params.get("bootstrap_scan_dates", [])}
+        if scan_dates:
+            # 目录按缺口首尾查一次，只保留待补日期的景，避免为碎片日期创建大量短任务。
+            d0, d1 = min(scan_dates), max(scan_dates)
         patch_job(job_id, {"status": "running", "touch_started": True})
         lands = _load_lands(
             params["land_ids"],
@@ -1751,6 +1755,8 @@ def process_satellite_batch(
         except Exception:
             # S1 沿用原有 Planetary Computer 搜索；S2 的 primary/fallback 已在 helper 中处理。
             raise
+        if scan_dates:
+            scenes = [scene for scene in scenes if scene["date"] in scan_dates]
         # 失败明细用于批次结束后的定向补偿；保留“失败过”的候选集合，重复补偿是幂等的。
         failed_land_ids: set[str] = set()
         failed_scene_ids: set[str] = set()
@@ -2298,6 +2304,9 @@ def process_satellite_batch(
                 for key, value in final_snapshot.items()
                 if key != "published_products"
             }
+            if scan_dates and status == "completed" and not failed_count:
+                # 包括正常查到零景的日期；异常和部分完成仍可由下次请求补齐。
+                final_progress["bootstrap_catalog_complete"] = True
             patch_job(
                 job_id,
                 {

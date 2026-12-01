@@ -210,7 +210,10 @@ def _dispatch_weather_backfill(
     land_id: str,
 ) -> dict[str, Any]:
     extras = dict(task.extras or {})
-    kwargs: dict[str, Any] = {"mq_task_id": task.task_id}
+    kwargs: dict[str, Any] = (
+        {"job_id": str(extras["job_id"])} if extras.get("bootstrap_weather_job")
+        else {"mq_task_id": task.task_id}
+    )
     days = extras.get("days") or extras.get("weather_days")
     if days is not None:
         kwargs["days"] = int(days)
@@ -242,7 +245,10 @@ def _dispatch_soil_fetch(
     land_id: str,
 ) -> dict[str, Any]:
     extras = dict(task.extras or {})
-    kwargs: dict[str, Any] = {"mq_task_id": task.task_id}
+    kwargs: dict[str, Any] = (
+        {"bootstrap_http": True} if extras.get("bootstrap_soil_job")
+        else {"mq_task_id": task.task_id}
+    )
     args = [land_id]
     if extras.get("job_id"):
         args.append(str(extras["job_id"]))

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
+from hashlib import sha256
 
 import numpy as np
-from sqlalchemy import select, text
+from sqlalchemy import or_, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -40,6 +41,7 @@ from app.services.land_risk.types import (
 from app.services.parcel_insights import official_points
 
 _RECOMPUTE_KEY = "stored-products"
+_MANUAL_PREFIX = "stored-products-window:"
 _POLL_SECONDS = 10
 _RECENT_DAYS = 90
 _HISTORY_DAYS = 550
@@ -54,14 +56,14 @@ _METADATA_SQL = """
            pixel_data->>'stac_item_id' AS acquisition_id
     FROM agric_satellite.parcel_scene_products
     WHERE land_id = :land AND sensor = 'S2' AND date BETWEEN :start AND :end
-      AND ingested_at <= :as_of AND (acquired_at IS NULL OR acquired_at <= :as_of)
+      AND ingested_at <= :known_at AND (acquired_at IS NULL OR acquired_at <= :as_of)
     ORDER BY date, scene_id
 """
 _PIXELS_SQL = text("""
     SELECT date, scene_id, pixel_data
     FROM agric_satellite.parcel_scene_products
     WHERE land_id = :land AND sensor = 'S2' AND date BETWEEN :start AND :end
-      AND ingested_at <= :as_of AND (acquired_at IS NULL OR acquired_at <= :as_of)
+      AND ingested_at <= :known_at AND (acquired_at IS NULL OR acquired_at <= :as_of)
 """)
 
 
@@ -89,6 +91,60 @@ def schedule_land_risk(session: Session, land_id: str, now: datetime) -> None:
             },
         )
     )
+
+
+
+def manual_risk_windows(session: Session, land_id: str) -> set[tuple[date, date]]:
+    """一键补数授权只覆盖登记过的日期，不把地块变成全量自动评估。"""
+    rows = session.scalars(select(Job.params_json).where(
+        Job.land_id == land_id, Job.type == "land_data_bootstrap",
+        Job.status != "failed", Job.params_json["risk_requested"].astext == "true",
+    )).all()
+    return {(date.fromisoformat(row["date_from"]), date.fromisoformat(row["date_to"])) for row in rows}
+
+
+def schedule_manual_risk_window(
+    session: Session, land_id: str, start: date, end: date,
+) -> tuple[str, str | None]:
+    # 封入观测窗及已落库输入版本，历史区间不同、补到新产品都产生新的评估任务。
+    inputs = session.execute(text("""
+        WITH scenes AS (
+            SELECT count(*) AS total, max(ingested_at) AS latest
+            FROM agric_satellite.parcel_scene_products
+            WHERE land_id = :land AND date BETWEEN :start AND :end
+        ), weather AS (
+            SELECT count(*) AS total, max(updated_at) AS latest
+            FROM agric_satellite.weather_daily
+            WHERE land_id = :land AND date BETWEEN :start AND :end
+        )
+        SELECT scenes.total, scenes.latest, weather.total, weather.latest
+        FROM scenes CROSS JOIN weather
+    """), {"land": land_id, "start": start, "end": end}).one()
+    stamp = sha256("|".join(str(value) for value in inputs).encode()).hexdigest()
+    signature = f"{_MANUAL_PREFIX}{start.isoformat()}:{end.isoformat()}:{stamp}"
+    now = datetime.now(timezone.utc)
+    statement = insert(LandRiskJob).values(
+        land_id=land_id, capability=CAP_BUNDLE, algorithm_version=ALGORITHM_VERSION_PHASE1,
+        input_signature=signature, status="pending", available_at=now, updated_at=now,
+    )
+    job_id = session.scalar(statement.on_conflict_do_nothing(
+        constraint="land_risk_jobs_uniq"
+    ).returning(LandRiskJob.id))
+    if job_id is not None:
+        return str(job_id), None
+    existing = session.scalar(select(LandRiskJob).where(
+        LandRiskJob.land_id == land_id, LandRiskJob.capability == CAP_BUNDLE,
+        LandRiskJob.algorithm_version == ALGORITHM_VERSION_PHASE1,
+        LandRiskJob.input_signature == signature,
+    ))
+    return str(existing.id), "risk_already_evaluated" if existing.status == "completed" else "risk_already_queued"
+
+
+def _manual_job_window(signature: str) -> tuple[date, date] | None:
+    if not signature.startswith(_MANUAL_PREFIX):
+        return None
+    start, end, _ = signature.removeprefix(_MANUAL_PREFIX).split(":")
+    return date.fromisoformat(start), date.fromisoformat(end)
 
 
 def _stored_plans(
@@ -187,12 +243,19 @@ def _scene_observation(
 
 
 def load_stored_bundle(
-    session: Session, land: LandParcel, as_of: datetime
+    session: Session, land: LandParcel, as_of: datetime, *, window: tuple[date, date] | None = None
 ) -> BundleInput:
     """从已经持久化的 S2 元数据和地块像元重建证据，缺少的空间对照保持未知。"""
-    end = as_of.astimezone(SHANGHAI).date()
-    start = end - timedelta(days=_HISTORY_DAYS)
-    query = {"land": land.land_id, "start": start, "end": end, "as_of": as_of}
+    known_at = as_of
+    if window:
+        start, end = window
+        # 手动补历史资料时，新入库的旧影像可以使用；观测日仍受所选结束日限制。
+        as_of = min(known_at, datetime.combine(end, time.max, SHANGHAI))
+    else:
+        end = as_of.astimezone(SHANGHAI).date()
+        start = end - timedelta(days=_HISTORY_DAYS)
+    query = {"land": land.land_id, "start": start, "end": end,
+             "as_of": as_of, "known_at": known_at}
     rows = [dict(row) for row in session.execute(text(_METADATA_SQL), query).mappings()]
 
     optical = [
@@ -212,14 +275,15 @@ def load_stored_bundle(
     sow = land.autumn_sowing_date
     if sow and sow <= end:
         records.append(PlantingRecord("冬小麦", sow, None))
-    plans = _stored_plans(session, land.land_id, as_of)
+    plans = _stored_plans(session, land.land_id, known_at)
 
     # 长历史只读取元数据推物候，逐景像元只读当前作季的最近窗口。
     active = current_season(attribute_seasons(records, plans, optical), end)
-    query["start"] = max(
-        end - timedelta(days=_RECENT_DAYS),
-        datetime.fromisoformat(active["start_date"]).date() if active else start,
-    )
+    if window is None:
+        query["start"] = max(
+            end - timedelta(days=_RECENT_DAYS),
+            datetime.fromisoformat(active["start_date"]).date() if active else start,
+        )
     meta = {
         (row["date"], row["scene_id"]): row
         for row in rows
@@ -241,6 +305,8 @@ def load_stored_bundle(
         records=records,
         plans=plans,
         optical_windows=optical,
+        availability_cutoff=known_at if window else None,
+        observation_start=window[0] if window else None,
     )
 
 
@@ -248,10 +314,16 @@ def drain_land_risk_once() -> bool:
     """领一条任务。失败只回滚该次发布，保留任务并延后重试。"""
     with SyncSession.begin() as session:
         now = datetime.now(timezone.utc)
+        # 未执行一期库迁移时保留周期轮询，但避免每轮报缺表。
+        if session.scalar(text("SELECT to_regclass('agric_satellite.land_risk_jobs')")) is None:
+            return False
         job = session.scalar(
             select(LandRiskJob)
             .where(
-                LandRiskJob.input_signature == _RECOMPUTE_KEY,
+                or_(
+                    LandRiskJob.input_signature == _RECOMPUTE_KEY,
+                    LandRiskJob.input_signature.startswith(_MANUAL_PREFIX),
+                ),
                 LandRiskJob.algorithm_version == ALGORITHM_VERSION_PHASE1,
                 LandRiskJob.status == "pending",
                 LandRiskJob.available_at <= now,
@@ -267,7 +339,9 @@ def drain_land_risk_once() -> bool:
                 land = session.get(LandParcel, job.land_id)
                 if land is not None and land.deleted_at is None:
                     persist_bundle(
-                        session, evaluate_bundle(load_stored_bundle(session, land, now))
+                        session, evaluate_bundle(load_stored_bundle(
+                            session, land, now, window=_manual_job_window(job.input_signature)
+                        ))
                     )
             job.status = "completed"
             job.completed_at = now

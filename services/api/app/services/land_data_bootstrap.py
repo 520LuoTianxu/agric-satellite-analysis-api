@@ -9,22 +9,19 @@
 
 from __future__ import annotations
 
-import asyncio
 import uuid
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import Session
 
 from agric_satellite_analysis_common.scheduled_land_filter import (
     BYPASS_SCHEDULE_LAND_FILTER_PARAM,
 )
 from agric_satellite_analysis_common.task_priority import MANUAL_TASK_PRIORITY
 from agric_satellite_analysis_common.weather_window import (
-    MAX_WEATHER_HISTORY_DAYS,
     resolve_historical_weather_window,
 )
 from app.core.logging import logger
@@ -33,9 +30,11 @@ from app.models.tables import (
     LandParcel,
     SoilFieldSummary,
     SoilProfile,
+    SoilLayer,
     WeatherDaily,
     WorkItem,
 )
+from app.services.work_items import enqueue_work_item, work_item_idempotency_key
 from app.services.satellite_batch import (
     build_satellite_batch_jobs_async,
     find_invalid_satellite_lands,
@@ -90,46 +89,6 @@ def resolve_bootstrap_window(
     return start_day, end_day
 
 
-def has_manual_risk_request(
-    session: Session,
-    land_id: str,
-    observed_at: datetime | date | None = None,
-) -> bool:
-    """该地块是否已通过一键补数登记了风险任务，且观测日落在请求窗内。"""
-    rows = session.scalars(
-        select(Job.params_json)
-        .where(
-            Job.land_id == land_id,
-            Job.type == LAND_DATA_BOOTSTRAP_JOB_TYPE,
-            Job.status != "failed",
-        )
-        .order_by(Job.created_at.desc())
-        .limit(20)
-    ).all()
-    observed_day: date | None
-    if observed_at is None:
-        observed_day = None
-    elif isinstance(observed_at, datetime):
-        observed_day = observed_at.astimezone(SHANGHAI).date()
-    else:
-        observed_day = observed_at
-    for params in rows:
-        if not isinstance(params, dict) or not params.get("risk_requested"):
-            continue
-        try:
-            window_start = date.fromisoformat(str(params.get("date_from"))[:10])
-            window_end = date.fromisoformat(str(params.get("date_to"))[:10])
-        except (TypeError, ValueError):
-            continue
-        if observed_day is None or window_start <= observed_day <= window_end:
-            return True
-    return False
-
-
-MAX_WEATHER_GAP_TASKS = 12
-_RISK_INPUT_LOOKBACK_DAYS = 550
-
-
 def iter_days(start: date, end: date):
     cursor = start
     while cursor <= end:
@@ -154,20 +113,6 @@ def missing_date_ranges(
         run_start = previous = day
     ranges.append((run_start, previous))
     return ranges
-
-
-def collapse_date_ranges(
-    ranges: list[tuple[date, date]], *, limit: int = MAX_WEATHER_GAP_TASKS
-) -> tuple[list[tuple[date, date]], bool]:
-    if len(ranges) <= limit:
-        return ranges, False
-    return [(ranges[0][0], ranges[-1][1])], True
-
-
-def range_fully_covered(start: date, end: date, existing: set[date]) -> bool:
-    if start > end:
-        return True
-    return all(day in existing for day in iter_days(start, end))
 
 
 async def load_existing_scene_dates(
@@ -225,48 +170,69 @@ async def load_existing_weather_dates(
 
 
 async def has_usable_soil_profile(db: AsyncSession, land_id: str) -> bool:
-    summary = await db.scalar(
-        select(SoilFieldSummary.id).where(SoilFieldSummary.land_id == land_id).limit(1)
+    latest = (
+        select(SoilProfile.id)
+        .where(SoilProfile.land_id == land_id)
+        .order_by(SoilProfile.fetched_at.desc(), SoilProfile.id.desc())
+        .limit(1)
+        .scalar_subquery()
     )
-    if summary is not None:
-        return True
+    # 土壤页读取最新剖面；带不到有效指标的空层或空汇总不能挡住修复。
     profile = await db.scalar(
-        select(SoilProfile.id).where(SoilProfile.land_id == land_id).limit(1)
-    )
-    return profile is not None
-
-
-async def newest_risk_input_at(
-    db: AsyncSession, land_id: str, *, end: date
-) -> datetime | None:
-    """最近一次会影响 stored-products 评估的产品或天气入库时间。"""
-    start = end - timedelta(days=_RISK_INPUT_LOOKBACK_DAYS)
-    scene_at = (
-        await db.execute(
-            text(
-                """
-                SELECT max(ingested_at)
-                FROM agric_satellite.parcel_scene_products
-                WHERE land_id = :land_id
-                  AND date <= :date_to
-                """
+        select(SoilLayer.id)
+        .where(
+            SoilLayer.profile_id == latest,
+            or_(
+                SoilLayer.sand_pct.is_not(None),
+                SoilLayer.silt_pct.is_not(None),
+                SoilLayer.clay_pct.is_not(None),
+                SoilLayer.ph.is_not(None),
+                SoilLayer.soc_g_kg.is_not(None),
+                SoilLayer.bd_kg_dm3.is_not(None),
+                SoilLayer.cec_cmol_kg.is_not(None),
+                SoilLayer.nitrogen_g_kg.is_not(None),
+                SoilLayer.cfvo_pct.is_not(None),
+                SoilLayer.fc_vol_pct.is_not(None),
+                SoilLayer.wp_vol_pct.is_not(None),
+                SoilLayer.awc_mm.is_not(None),
+                SoilLayer.ksat_cm_day.is_not(None),
             ),
-            {"land_id": land_id, "date_to": end},
         )
-    ).scalar()
-    weather_at = await db.scalar(
-        select(func.max(WeatherDaily.updated_at)).where(
-            WeatherDaily.land_id == land_id,
-            WeatherDaily.date >= start,
-            WeatherDaily.date <= end,
-        )
+        .limit(1)
     )
-    stamps = [
-        value if value.tzinfo else value.replace(tzinfo=timezone.utc)
-        for value in (scene_at, weather_at)
-        if value is not None
-    ]
-    return max(stamps) if stamps else None
+    if profile is not None:
+        return True
+    summary = await db.scalar(
+        select(SoilFieldSummary.id)
+        .where(
+            SoilFieldSummary.land_id == land_id,
+            SoilFieldSummary.profile_id == latest,
+            or_(
+                SoilFieldSummary.avg_ph.is_not(None),
+                SoilFieldSummary.total_soc_stock_t_ha.is_not(None),
+                SoilFieldSummary.rootzone_awc_mm.is_not(None),
+                func.nullif(func.btrim(SoilFieldSummary.dominant_texture), "").is_not(
+                    None
+                ),
+            ),
+        )
+        .limit(1)
+    )
+    return summary is not None
+
+
+async def _overlapping_jobs(db, land_id, kind, start, end, statuses):
+    return (
+        await db.scalars(
+            select(Job).where(
+                Job.land_id == land_id,
+                Job.type == kind,
+                Job.status.in_(statuses),
+                Job.params_json["date_from"].astext <= end.isoformat(),
+                Job.params_json["date_to"].astext >= start.isoformat(),
+            )
+        )
+    ).all()
 
 
 def _side(
@@ -319,10 +285,37 @@ async def _queue_satellite(
     if land.land_id in invalid:
         return _side(status="skipped", reason="invalid_geometry")
     existing = await load_existing_scene_dates(db, land.land_id, start, end)
-    existing_note = (
-        f"window already has {len(existing['S2'])} S2 dates and "
-        f"{len(existing['S1'])} S1 dates"
-    )
+    scanned = {sensor: set() for sensor in existing}
+    active = {sensor: set() for sensor in existing}
+    today = datetime.now(SHANGHAI).date()
+    for job in await _overlapping_jobs(
+        db,
+        land.land_id,
+        "satellite_batch",
+        start,
+        end,
+        ("pending", "running", "completed"),
+    ):
+        params = job.params_json
+        sensor = params.get("sensor")
+        days = params.get("bootstrap_scan_dates")
+        if sensor not in existing or days is None:
+            continue
+        if job.status == "completed":
+            progress = job.progress_json or {}
+            if not progress.get("bootstrap_catalog_complete"):
+                continue
+            target = scanned[sensor]
+        else:
+            target = active[sensor]
+        # 当天仍可能有新景，只复用已结束日期的成功目录扫描。
+        target.update(
+            day
+            for value in days
+            if start <= (day := date.fromisoformat(value)) <= end
+            and (job.status != "completed" or day < today)
+        )
+    existing_note = f"已有 S2 {len(existing['S2'])} 日、S1 {len(existing['S1'])} 日"
     try:
         _, jobs = await build_satellite_batch_jobs_async(
             [land],
@@ -341,32 +334,34 @@ async def _queue_satellite(
             error=str(exc),
         )
         return _side(
-            status="skipped", reason="satellite_dispatch_failed", note=str(exc)[:300]
+            status="failed", reason="satellite_dispatch_failed", note=str(exc)[:300]
         )
     kept = []
-    skipped_chunks = 0
     for job in jobs:
-        params = job.params_json or {}
-        sensor = str(params.get("sensor") or "").upper()
-        try:
-            chunk_start = date.fromisoformat(str(params.get("date_from"))[:10])
-            chunk_end = date.fromisoformat(str(params.get("date_to"))[:10])
-        except (TypeError, ValueError):
+        params = job.params_json
+        sensor = params["sensor"]
+        chunk_start = date.fromisoformat(params["date_from"])
+        chunk_end = date.fromisoformat(params["date_to"])
+        known = existing[sensor] | scanned[sensor] | active[sensor]
+        missing = [
+            day.isoformat()
+            for day in iter_days(chunk_start, chunk_end)
+            if day not in known
+        ]
+        if missing:
+            job.params_json = {**params, "bootstrap_scan_dates": missing}
             kept.append(job)
-            continue
-        covered = existing.get(sensor, set())
-        if range_fully_covered(chunk_start, chunk_end, covered):
-            skipped_chunks += 1
-            continue
-        kept.append(job)
     if not kept:
         return _side(
             status="skipped",
-            reason="satellite_already_present",
-            note=(
-                f"{existing_note}; every planned S1/S2 chunk in the window "
-                "already has ingested dates, so no download jobs were queued"
+            reason="satellite_already_queued"
+            if any(active.values())
+            else (
+                "satellite_already_checked"
+                if any(scanned.values())
+                else "satellite_already_present"
             ),
+            note=existing_note,
         )
     db.add_all(kept)
     await stage_satellite_batch_dispatches(
@@ -389,33 +384,24 @@ async def _queue_satellite(
         status="queued",
         job_ids=[str(item) for item in job_ids],
         work_item_ids=work_ids,
-        note=(
-            f"{existing_note}; queued {len(job_ids)} jobs for remaining dates/sensors"
-            + (
-                f", skipped {skipped_chunks} already-complete chunks"
-                if skipped_chunks
-                else ""
-            )
-            + "; already ingested dates will not be re-downloaded"
-        ),
+        note=f"{existing_note}，新增 {len(job_ids)} 个待领取批次",
     )
 
 
-def _publish_domain_task(
-    *,
-    type: str,
-    land_id: str,
-    extras: dict[str, Any],
-    task_id: str,
-) -> str:
-    from app.mq_publish import publish_api_task
-
-    return publish_api_task(
-        type=type,
-        land_id=land_id,
-        extras=extras,
-        task_id=task_id,
+async def _stage_download(db: AsyncSession, job: Job) -> WorkItem:
+    # Job 与工单使用同一个 API 事务；下载机只能领取已经提交的完整任务。
+    db.add(job)
+    await db.flush()
+    task_id = str(job.id)
+    extras = {"job_id": task_id, **job.params_json}
+    return await enqueue_work_item(
+        db,
+        type=job.type,
+        payload={"land_id": job.land_id, "extras": extras, "task_id": task_id},
         priority=MANUAL_TASK_PRIORITY,
+        idempotency_key=work_item_idempotency_key(
+            job.type, task_id=task_id, extras=extras
+        ),
     )
 
 
@@ -428,7 +414,9 @@ async def _queue_weather(
     parent_job_id: uuid.UUID,
 ) -> dict[str, Any]:
     try:
-        window = resolve_historical_weather_window(date_from=start, date_to=end)
+        window = resolve_historical_weather_window(
+            today=datetime.now(SHANGHAI).date(), date_from=start, date_to=end
+        )
     except ValueError as exc:
         reason = "weather_window_invalid"
         message = str(exc)
@@ -440,24 +428,33 @@ async def _queue_weather(
     existing = await load_existing_weather_dates(
         db, land.land_id, window.start, window.end
     )
-    total_days = (window.end - window.start).days + 1
-    ranges = missing_date_ranges(window.start, window.end, existing)
+    in_flight = set()
+    for job in await _overlapping_jobs(
+        db,
+        land.land_id,
+        "weather_backfill",
+        window.start,
+        window.end,
+        ("pending", "running"),
+    ):
+        in_flight.update(
+            iter_days(
+                max(window.start, date.fromisoformat(job.params_json["date_from"])),
+                min(window.end, date.fromisoformat(job.params_json["date_to"])),
+            )
+        )
+    ranges = missing_date_ranges(window.start, window.end, existing | in_flight)
     if not ranges:
         return _side(
             status="skipped",
-            reason="weather_already_present",
-            note=(
-                f"{total_days} historical days "
-                f"({window.start.isoformat()} to {window.end.isoformat()}) "
-                "already exist in weather_daily"
+            reason=(
+                "weather_already_queued"
+                if in_flight - existing
+                else "weather_already_present"
             ),
         )
-    queued_ranges, collapsed = collapse_date_ranges(ranges)
-    job_ids: list[str] = []
-    work_ids: list[str] = []
-    task_ids: list[str] = []
-    missing_days = sum((item[1] - item[0]).days + 1 for item in ranges)
-    for index, (gap_start, gap_end) in enumerate(queued_ranges):
+    job_ids, work_ids = [], []
+    for gap_start, gap_end in ranges:
         job = Job(
             land_id=land.land_id,
             type="weather_backfill",
@@ -466,60 +463,20 @@ async def _queue_weather(
             params_json={
                 "date_from": gap_start.isoformat(),
                 "date_to": gap_end.isoformat(),
+                "bootstrap_weather_job": True,
                 **BYPASS_EXTRAS,
             },
         )
-        db.add(job)
-        await db.flush()
-        task_id = str(uuid.uuid5(job.id, f"weather-backfill-{index}"))
-        extras = {
-            "date_from": gap_start.isoformat(),
-            "date_to": gap_end.isoformat(),
-            "job_id": str(job.id),
-            **BYPASS_EXTRAS,
-        }
-        try:
-            published = _publish_domain_task(
-                type="weather_backfill",
-                land_id=land.land_id,
-                extras=extras,
-                task_id=task_id,
-            )
-        except Exception as exc:
-            logger.exception(
-                "land_data_bootstrap_weather_failed",
-                land_id=land.land_id,
-                error=str(exc),
-            )
-            job.status = "failed"
-            job.error = str(exc)[:3900]
-            if not job_ids:
-                return _side(
-                    status="skipped",
-                    reason="publish_failed",
-                    job_ids=[str(job.id)],
-                    note=str(exc)[:300],
-                )
-            break
+        item = await _stage_download(db, job)
         job_ids.append(str(job.id))
-        task_ids.append(published)
-        work_ids.extend(
-            await _lookup_work_ids(
-                db, keys=[f"weather_backfill:{task_id}"], parent_ids=[job.id]
-            )
-        )
-    note = (
-        f"queued {missing_days} missing weather days in {len(ranges)} gap(s); "
-        f"skipped {len(existing)} existing days"
-    )
-    if collapsed:
-        note += "; adjacent gaps were merged into one fetch window"
+        work_ids.append(str(item.id))
+    days = sum((end - start).days + 1 for start, end in ranges)
     return _side(
         status="queued",
         job_ids=job_ids,
         work_item_ids=work_ids,
-        task_ids=task_ids,
-        note=note,
+        task_ids=job_ids,
+        note=f"排队 {days} 个缺失天气日，共 {len(ranges)} 段",
     )
 
 
@@ -535,132 +492,46 @@ async def _queue_soil(
             reason="soil_profile_present",
             note="usable soil profile already exists; not a historical series or lab NPK, no forced refresh",
         )
+    pending = await db.scalar(
+        select(Job.id)
+        .where(
+            Job.land_id == land.land_id,
+            Job.type == "soil_fetch",
+            Job.status.in_(("pending", "running")),
+        )
+        .limit(1)
+    )
+    if pending is not None:
+        return _side(
+            status="skipped", reason="soil_already_queued", job_ids=[str(pending)]
+        )
     job = Job(
         land_id=land.land_id,
         type="soil_fetch",
         status="pending",
         parent_job_id=parent_job_id,
-        params_json=dict(BYPASS_EXTRAS),
+        params_json={"bootstrap_soil_job": True, **BYPASS_EXTRAS},
     )
-    db.add(job)
-    await db.flush()
-    task_id = str(uuid.uuid5(job.id, "soil-fetch"))
-    extras = {"job_id": str(job.id), **BYPASS_EXTRAS}
-    try:
-        published = _publish_domain_task(
-            type="soil_fetch",
-            land_id=land.land_id,
-            extras=extras,
-            task_id=task_id,
-        )
-    except Exception as exc:
-        logger.exception(
-            "land_data_bootstrap_soil_failed",
-            land_id=land.land_id,
-            error=str(exc),
-        )
-        job.status = "failed"
-        job.error = str(exc)[:3900]
-        return _side(
-            status="skipped",
-            reason="publish_failed",
-            job_ids=[str(job.id)],
-            note=str(exc)[:300],
-        )
-    key = f"soil_fetch:{job.id}"
-    work_ids = await _lookup_work_ids(db, keys=[key], parent_ids=[job.id])
+    item = await _stage_download(db, job)
     return _side(
         status="queued",
         job_ids=[str(job.id)],
-        work_item_ids=work_ids,
-        task_ids=[published],
-        note="no usable soil profile yet; queued current SoilGrids/Polaris refresh, not lab NPK",
+        work_item_ids=[str(item.id)],
+        task_ids=[str(job.id)],
+        note="排队补充当前土壤剖面",
     )
-
-
-def register_manual_risk_job(land_id: str) -> str | None:
-    """为该地块登记/唤醒一条 stored-products 风险任务，供 API 本机 worker 消费。"""
-    from app.core.database_sync import SyncSession
-    from app.models.land_risk import LandRiskJob
-    from app.services.land_risk.constants import ALGORITHM_VERSION_PHASE1, CAP_BUNDLE
-    from app.services.land_risk.worker import schedule_land_risk
-
-    session = SyncSession()
-    try:
-        schedule_land_risk(session, land_id, datetime.now(tz=SHANGHAI).astimezone())
-        session.commit()
-        job_id = session.scalar(
-            select(LandRiskJob.id)
-            .where(
-                LandRiskJob.land_id == land_id,
-                LandRiskJob.capability == CAP_BUNDLE,
-                LandRiskJob.algorithm_version == ALGORITHM_VERSION_PHASE1,
-            )
-            .order_by(LandRiskJob.updated_at.desc())
-            .limit(1)
-        )
-        return str(job_id) if job_id else None
-    except Exception:
-        session.rollback()
-        raise
-    finally:
-        session.close()
 
 
 async def _queue_risk(
-    db: AsyncSession,
-    land: LandParcel,
-    *,
-    start: date,
-    end: date,
+    db: AsyncSession, land: LandParcel, *, start: date, end: date
 ) -> dict[str, Any]:
-    from app.models.land_risk import LandRiskJob
-    from app.services.land_risk.constants import ALGORITHM_VERSION_PHASE1, CAP_BUNDLE
-    from app.services.land_risk.worker import _RECOMPUTE_KEY
+    from app.services.land_risk.worker import schedule_manual_risk_window
 
-    existing_job = await db.scalar(
-        select(LandRiskJob)
-        .where(
-            LandRiskJob.land_id == land.land_id,
-            LandRiskJob.capability == CAP_BUNDLE,
-            LandRiskJob.algorithm_version == ALGORITHM_VERSION_PHASE1,
-            LandRiskJob.input_signature == _RECOMPUTE_KEY,
-        )
-        .order_by(LandRiskJob.updated_at.desc())
-        .limit(1)
+    job_id, reason = await db.run_sync(
+        lambda session: schedule_manual_risk_window(session, land.land_id, start, end)
     )
-    newest = await newest_risk_input_at(db, land.land_id, end=end)
-    if existing_job is not None:
-        reference = existing_job.completed_at or existing_job.available_at
-        if reference is not None and reference.tzinfo is None:
-            reference = reference.replace(tzinfo=timezone.utc)
-        if existing_job.status in ("pending", "running"):
-            if newest is None or (reference is not None and newest <= reference):
-                return _side(
-                    status="skipped",
-                    reason="risk_already_queued",
-                    job_ids=[str(existing_job.id)],
-                    note="a stored-products risk job is already pending for the same inputs",
-                )
-        elif existing_job.status == "completed" and existing_job.completed_at:
-            if newest is None or newest <= reference:
-                return _side(
-                    status="skipped",
-                    reason="risk_already_evaluated",
-                    job_ids=[str(existing_job.id)],
-                    note=(
-                        "already evaluated from the same ingested products in this "
-                        "window; will register again only when new inputs arrive"
-                    ),
-                )
-    risk_job_id = await asyncio.to_thread(register_manual_risk_job, land.land_id)
     return _side(
-        status="queued",
-        job_ids=[risk_job_id] if risk_job_id else [],
-        note=(
-            "registered land_risk_jobs for stored products; later scenes still "
-            "report via internal evaluate"
-        ),
+        status="skipped" if reason else "queued", reason=reason, job_ids=[job_id]
     )
 
 
@@ -695,18 +566,8 @@ async def bootstrap_land_data(
     )
     soil = await _queue_soil(db, land, parent_job_id=parent.id)
 
-    risk = _side(status="skipped", reason="land_risk_unavailable")
-    try:
-        risk = await _queue_risk(db, land, start=start, end=end)
-    except Exception as exc:
-        logger.exception(
-            "land_data_bootstrap_risk_failed",
-            land_id=land.land_id,
-            error=str(exc),
-        )
-        risk = _side(
-            status="skipped", reason="land_risk_unavailable", note=str(exc)[:300]
-        )
+    # 风险任务与下载任务一起提交；数据库异常会回滚本次全部登记，避免假报成功。
+    risk = await _queue_risk(db, land, start=start, end=end)
 
     parent.params_json = {
         **(parent.params_json or {}),
@@ -729,22 +590,3 @@ async def bootstrap_land_data(
         "soil": soil,
         "risk": risk,
     }
-
-
-__all__ = [
-    "BYPASS_EXTRAS",
-    "LAND_DATA_BOOTSTRAP_JOB_TYPE",
-    "SHANGHAI",
-    "bootstrap_land_data",
-    "collapse_date_ranges",
-    "has_manual_risk_request",
-    "has_usable_soil_profile",
-    "load_existing_scene_dates",
-    "load_existing_weather_dates",
-    "missing_date_ranges",
-    "newest_risk_input_at",
-    "parse_bootstrap_instant",
-    "range_fully_covered",
-    "register_manual_risk_job",
-    "resolve_bootstrap_window",
-]

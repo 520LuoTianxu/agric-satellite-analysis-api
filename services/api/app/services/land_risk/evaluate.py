@@ -94,11 +94,15 @@ class BundleInput:
     ponding_events: list[PondingInput] = field(default_factory=list)
     moisture: MoistureInput | None = None
     wind_events: list[WindEventInput] = field(default_factory=list)
+    availability_cutoff: datetime | None = None
+    observation_start: date | None = None
 
 
 def _input_signature(payload: BundleInput) -> str:
     # 所有输入内容都参与去重，避免同一版本号下的新斑块、作季或质量被忽略。
     values = asdict(payload)
+    # 同一批产品在不同执行时刻重跑，仍使用相同的评估输入签名。
+    values.pop("availability_cutoff", None)
     for key in (
         "observations",
         "quality",
@@ -169,6 +173,7 @@ def evaluate_bundle(payload: BundleInput) -> dict[str, Any]:
     """纯计算：返回可落库的已发布修订文档，不读写数据库。"""
     evaluated_at = _now()
     as_of = _utc(payload.as_of)
+    known_at = _utc(payload.availability_cutoff) if payload.availability_cutoff else as_of
     as_of_date = _as_date(as_of)
     attribution = attribute_seasons(
         payload.records,
@@ -178,11 +183,13 @@ def evaluate_bundle(payload: BundleInput) -> dict[str, Any]:
     season = current_season(attribution, as_of_date, payload.season_id)
     season_id = (season or {}).get("season_id") or "unknown"
     start, cutoff = _season_interval(attribution, season, as_of_date)
+    if payload.observation_start is not None:
+        start = max(start, payload.observation_start)
     # 锁定评估截面及作季后再计数，重放历史时不能引用尚未到达的场景。
     quality = [
         item
         for item in payload.quality
-        if _available(item.available_at, as_of)
+        if _available(item.available_at, known_at)
         and _available(item.observed_at, as_of)
         and (
             (
@@ -206,7 +213,7 @@ def evaluate_bundle(payload: BundleInput) -> dict[str, Any]:
         if (
             not start <= obs.date <= cutoff
             or not _available(obs.observed_at, as_of)
-            or not _available(obs.available_at, as_of)
+            or not _available(obs.available_at, known_at)
         ):
             continue
         key = (obs.source_type, obs.source_id, obs.source_version)
@@ -333,7 +340,7 @@ def evaluate_bundle(payload: BundleInput) -> dict[str, Any]:
     item = payload.greenup
     if (item and season and crop_context.get("crop_family") == "winter_wheat"
             and (not item.season_id or item.season_id == season_id)
-            and _available(item.available_at, as_of)):
+            and _available(item.available_at, known_at)):
         if item.midpoint_date and not start <= item.midpoint_date <= cutoff:
             item = replace(item, midpoint_date=None)
         item = replace(
@@ -346,13 +353,13 @@ def evaluate_bundle(payload: BundleInput) -> dict[str, Any]:
         greenup = with_moment(assess_greenup(item), item, "midpoint_date")
     emergence = None
     item = payload.emergence
-    if (item and season and _available(item.available_at, as_of)
+    if (item and season and _available(item.available_at, known_at)
             and (item.sow_date is None or start <= item.sow_date <= cutoff)
             and (item.date is None or start <= item.date <= cutoff)):
         emergence = with_moment(assess_emergence(item), item)
     fingerprint = None
     item = payload.fingerprint
-    if item and _available(item.available_at, as_of):
+    if item and _available(item.available_at, known_at):
         fingerprint = with_moment(assess_fingerprint(item), item)
     ponding_inputs = list(payload.ponding_events or [])
     if payload.ponding is not None:
@@ -363,17 +370,17 @@ def evaluate_bundle(payload: BundleInput) -> dict[str, Any]:
         with_moment(assess_ponding(item, as_of=cutoff), item)
         for item in ponding_inputs
         if start <= item.rain_start <= item.rain_end <= cutoff
-        and _available(item.available_at, as_of)
+        and _available(item.available_at, known_at)
     ]
     ponding = _pick_weather_result(ponding_results)
     moisture = None
     item = payload.moisture
-    if item and season and start <= item.date <= cutoff and _available(item.available_at, as_of):
+    if item and season and start <= item.date <= cutoff and _available(item.available_at, known_at):
         moisture = with_moment(assess_moisture(item), item)
     lodging_results = [
         with_moment(assess_lodging(item, as_of=cutoff), item)
         for item in payload.wind_events
-        if season and start <= item.wind_date <= cutoff and _available(item.available_at, as_of)
+        if season and start <= item.wind_date <= cutoff and _available(item.available_at, known_at)
     ]
     lodging = _pick_weather_result(lodging_results)
 
