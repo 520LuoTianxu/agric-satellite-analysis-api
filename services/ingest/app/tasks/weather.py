@@ -422,6 +422,7 @@ def fetch_weather_for_land(
     backfill_days: int = 0,
     date_from: str | date | None = None,
     date_to: str | date | None = None,
+    bypass_schedule_land_filter: bool = False,
 ) -> dict:
     """Fetch weather data from Open-Meteo for a single land parcel.
 
@@ -452,7 +453,7 @@ def fetch_weather_for_land(
             from agric_satellite_analysis_common.internal_api import resolve_land
 
             remote = resolve_land(land_id=land_id)
-            if not is_scheduled_land_allowed(
+            if not bypass_schedule_land_filter and not is_scheduled_land_allowed(
                 remote.get("base_id"), remote.get("land_area_mu")
             ):
                 logger.info(
@@ -471,8 +472,9 @@ def fetch_weather_for_land(
             from app.models.tables import LandParcel
 
             land = session.get(LandParcel, land_id)
-            if not land or not is_scheduled_land_allowed(
-                land.base_id, land.land_area_mu
+            if not land or (
+                not bypass_schedule_land_filter
+                and not is_scheduled_land_allowed(land.base_id, land.land_area_mu)
             ):
                 logger.info("weather_land_filtered", land_id=land_id)
                 return {
@@ -1054,7 +1056,9 @@ def backfill_weather_for_land(
     date_from: str | date | None = None,
     date_to: str | date | None = None,
     years: int | None = None,
-    mq_task_id: str | None = None) -> dict:
+    mq_task_id: str | None = None,
+    bypass_schedule_land_filter: bool = False,
+) -> dict:
     """Trigger a historical weather backfill for one land parcel.
 
     Called on land parcel creation or manually via API / CloudAMQP weather_backfill.
@@ -1080,6 +1084,7 @@ def backfill_weather_for_land(
             backfill_days=backfill,
             date_from=window.start,
             date_to=window.end,
+            bypass_schedule_land_filter=bypass_schedule_land_filter,
         )
         if mq_task_id:
             try:

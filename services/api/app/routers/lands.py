@@ -50,6 +50,7 @@ from app.core.request_body import (
 )
 from app.core.rate_limit import limiter
 from app.middleware.auth import OrgContext, require_roles
+from app.middleware.risk_auth import RiskContext, get_risk_context
 from app.models.tables import (
     AuditEvent,
     Alert,
@@ -60,6 +61,10 @@ from app.models.tables import (
     WeatherDaily,
 )
 from app.schemas.common import PaginatedResponse
+from app.schemas.data_bootstrap import (
+    LandDataBootstrapRequest,
+    LandDataBootstrapResponse,
+)
 from app.schemas.farm import (
     BackfillIndicesRequest,
     BackfillIndicesResponse,
@@ -70,6 +75,11 @@ from app.schemas.farm import (
     LandParcelOut,
     LandParcelUpdate,
 )
+from app.services.land_data_bootstrap import (
+    bootstrap_land_data,
+    resolve_bootstrap_window,
+)
+from app.services.land_risk.reads import authorized_land
 from app.services.mysql_land_sync import sync_selected_lands
 
 router = APIRouter()
@@ -799,6 +809,32 @@ async def _wave_start_for_land(db: AsyncSession, land_id: str):
     if sentinel is not None:
         return sentinel.created_at, sentinel
     return datetime.now(timezone.utc) - timedelta(hours=_BACKFILL_WAVE_FALLBACK_HOURS), None
+
+
+@router.post(
+    "/lands/{land_id}/data-bootstrap",
+    response_model=LandDataBootstrapResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+@limiter.limit("5/minute")
+async def bootstrap_land_data_endpoint(
+    request: Request,
+    land_id: str,
+    body: LandDataBootstrapRequest,
+    ctx: Annotated[RiskContext, Depends(get_risk_context)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
+    """按地块一键下发卫星补数、天气、土壤和风险任务，不等待下载完成。
+
+    鉴权只要求 Hr-Base-Id，并按 land_parcels.base_id 隔离，不走 AUTH_DISABLED
+    匿名绕过。用户触发的补数一律带 bypass_schedule_land_filter。
+    """
+    land = await authorized_land(db, land_id, ctx.base_id)
+    try:
+        start, end = resolve_bootstrap_window(body.start, body.end)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return await bootstrap_land_data(db, land, start=start, end=end)
 
 
 @router.post(

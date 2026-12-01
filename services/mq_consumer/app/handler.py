@@ -219,6 +219,8 @@ def _dispatch_weather_backfill(
             kwargs[key] = str(extras[key])[:10]
     if extras.get("years") is not None:
         kwargs["years"] = int(extras["years"])
+    if extras.get("bypass_schedule_land_filter") or extras.get("allow_excluded_bases"):
+        kwargs["bypass_schedule_land_filter"] = True
     async_result = _send_task(
         "app.tasks.weather.backfill_weather_for_land",
         args=[land_id],
@@ -292,6 +294,8 @@ def _dispatch_land_bootstrap(
             days = None
     if days is not None:
         weather_kwargs["days"] = int(days)
+    if extras.get("bypass_schedule_land_filter") or extras.get("allow_excluded_bases"):
+        weather_kwargs["bypass_schedule_land_filter"] = True
 
     weather = _send_task(
         "app.tasks.weather.backfill_weather_for_land",

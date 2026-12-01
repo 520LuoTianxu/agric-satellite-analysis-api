@@ -157,7 +157,9 @@ def parse_bundle_payload(land_id: str, body: dict[str, Any]) -> BundleInput:
         ponding=_parse_ponding(body.get("ponding")),
         ponding_events=[
             item
-            for item in (_parse_ponding(raw) for raw in body.get("ponding_events") or [])
+            for item in (
+                _parse_ponding(raw) for raw in body.get("ponding_events") or []
+            )
             if item is not None
         ],
         moisture=_parse_moisture(body.get("moisture")),
@@ -167,7 +169,6 @@ def parse_bundle_payload(land_id: str, body: dict[str, Any]) -> BundleInput:
             if item is not None
         ],
     )
-
 
 
 def _parse_greenup(raw: dict[str, Any] | None) -> GreenupInput | None:
@@ -209,7 +210,9 @@ def _parse_emergence(raw: dict[str, Any] | None) -> EmergenceInput | None:
         field_median=_float(raw.get("field_median")),
         index_name=str(raw.get("index_name") or "savi"),
         patch_area_ha=_float(raw.get("patch_area_ha")),
-        patch_geojson=raw.get("patch_geojson") if isinstance(raw.get("patch_geojson"), dict) else None,
+        patch_geojson=raw.get("patch_geojson")
+        if isinstance(raw.get("patch_geojson"), dict)
+        else None,
         patch_label=raw.get("patch_label"),
         persistent=bool(raw.get("persistent")),
         obs_count=_int(raw.get("obs_count")) or 0,
@@ -354,10 +357,9 @@ def evaluate_from_envelope(
     """持久化回执后登记输入。有普通影像时只提交后台任务。"""
     from app.core.config import settings
     from app.core.database_sync import SyncSession
+    from app.services.land_data_bootstrap import has_manual_risk_request
     from app.services.land_risk.worker import schedule_land_risk
 
-    if not getattr(settings, "land_risk_eval_enabled", False):
-        return None
     while isinstance(envelope.get("apply"), dict):
         envelope = envelope["apply"]
     while isinstance(stats.get("apply"), dict):
@@ -397,6 +399,10 @@ def evaluate_from_envelope(
     )
     if not land_ids:
         return None
+    observed_at = _dt(
+        extras.get("acquired_at") or extras.get("observed_at") or result.get("date")
+    )
+    auto_eval = getattr(settings, "land_risk_eval_enabled", False)
     sensor = str(
         extras.get("sensor")
         or result.get("sensor")
@@ -423,12 +429,18 @@ def evaluate_from_envelope(
         extras.get("source_version") or result.get("source_version") or "1"
     )
     available_at = _dt(extras.get("available_at")) or datetime.now(timezone.utc)
-    observed_at = _dt(
-        extras.get("acquired_at") or extras.get("observed_at") or result.get("date")
-    )
     risk_body = extras.get("risk_observations") or envelope.get("risk_observations")
     session = SyncSession()
     try:
+        # 全局自动评估仍默认关；仅对已一键登记的地块继续登记/排队。
+        if not auto_eval:
+            land_ids = [
+                item
+                for item in land_ids
+                if has_manual_risk_request(session, item, observed_at)
+            ]
+            if not land_ids:
+                return None
         queued = []
         for target in land_ids:
             # 多地块入库只重算各自的数据，结构化证据只能用于报送时声明的地块。
