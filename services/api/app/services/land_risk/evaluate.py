@@ -324,7 +324,7 @@ def evaluate_bundle(payload: BundleInput) -> dict[str, Any]:
         quality=quality,
         rain_windows=rains,
         optical_windows=[
-            win for win in payload.optical_windows if win.end <= as_of_date
+            win for win in payload.optical_windows if win.start <= as_of_date
         ],
     )
 

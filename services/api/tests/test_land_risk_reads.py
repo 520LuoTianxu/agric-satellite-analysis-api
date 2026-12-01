@@ -129,7 +129,8 @@ class RolloutTests(unittest.TestCase):
             self.assertNotEqual(reply.json().get("detail"), "LAND_RISK_EVAL_DISABLED")
             self.assertEqual(reply.status_code, 200)
             db_factory.assert_called()
-            publish.assert_called_once()
+            # 只有 land_id、没有观测时不得用空包写当前截面，但仍进入回放入口并提交。
+            publish.assert_not_called()
             session.commit.assert_called_once()
 
 

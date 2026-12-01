@@ -8,10 +8,10 @@ from hashlib import sha256
 from typing import Any
 
 from sqlalchemy import select, text
-from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from app.models.land_risk import LandRiskJob
+from app.models.land_risk import LandRiskEvent, LandRiskJob, LandRiskRevision
+from uuid import uuid4
 from app.models.tables import LandParcel
 from app.services.land_risk.constants import (
     ALGORITHM_VERSION,
@@ -83,17 +83,28 @@ def targets_needing_eval(
     targets: list[ReplayTarget],
     stamp_for: dict[tuple[str, date, date], str],
     published: set[str],
+    seasons_with_events: set[str],
 ) -> list[ReplayTarget]:
-    """已有相同数据哈希的已发布季跳过；当前截面已发布不能跳过未发布的历史季。"""
+    """相同哈希且该目标 season_id 下已有可读的已发布结论才跳过。"""
     needed = []
     for target in targets:
         stamp = stamp_for[(target.season_id, target.start, target.as_of_date)]
         signature = season_stamp_signature(
             target.season_id, target.start, target.as_of_date, stamp
         )
-        if signature not in published:
+        if not target_is_satisfied(signature, published, target.season_id, seasons_with_events):
             needed.append(target)
     return needed
+
+
+def target_is_satisfied(
+    signature: str,
+    published_stamps: set[str],
+    season_id: str,
+    seasons_with_events: set[str],
+) -> bool:
+    """有戳但该季读路仍空时必须重放，不能把旧戳当成已发布。"""
+    return signature in published_stamps and season_id in seasons_with_events
 
 
 def product_stamp(session: Session, land_id: str, start: date, end: date) -> str:
@@ -132,24 +143,58 @@ def season_stamp_published(session: Session, land_id: str, signature: str) -> bo
     return row is not None
 
 
+def season_has_published_events(session: Session, land_id: str, season_id: str) -> bool:
+    """该 season_id 下是否已有可读的已发布结论（与 risk-summary 读路一致）。"""
+    row = session.scalar(
+        select(LandRiskEvent.id)
+        .join(LandRiskRevision, LandRiskEvent.current_revision_id == LandRiskRevision.id)
+        .where(
+            LandRiskEvent.land_id == land_id,
+            LandRiskEvent.season_id == season_id,
+            LandRiskRevision.published.is_(True),
+        )
+        .limit(1)
+    )
+    return row is not None
+
+
+def target_already_published(
+    session: Session, land_id: str, season_id: str, signature: str
+) -> bool:
+    return season_stamp_published(session, land_id, signature) and season_has_published_events(
+        session, land_id, season_id
+    )
+
+
 def register_season_stamp(
     session: Session, land_id: str, season_id: str, signature: str, now: datetime
 ) -> None:
+    from app.services.land_risk.persist import _insert, _on_conflict_do_nothing
+
     session.execute(
-        insert(LandRiskJob)
-        .values(
-            land_id=land_id,
-            season_id=season_id,
-            capability=CAP_BUNDLE,
-            algorithm_version=ALGORITHM_VERSION,
-            input_signature=signature,
-            status="completed",
-            available_at=now,
-            updated_at=now,
-            completed_at=now,
-            attempts=1,
+        _on_conflict_do_nothing(
+            _insert(LandRiskJob, session).values(
+                id=uuid4(),
+                land_id=land_id,
+                season_id=season_id,
+                capability=CAP_BUNDLE,
+                algorithm_version=ALGORITHM_VERSION,
+                input_signature=signature,
+                status="completed",
+                available_at=now,
+                updated_at=now,
+                completed_at=now,
+                attempts=1,
+            ),
+            session,
+            constraint="land_risk_jobs_uniq",
+            index_elements=[
+                "land_id",
+                "capability",
+                "algorithm_version",
+                "input_signature",
+            ],
         )
-        .on_conflict_do_nothing(constraint="land_risk_jobs_uniq")
     )
 
 
@@ -300,7 +345,7 @@ def seasons_need_replay(
         signature = season_stamp_signature(
             target.season_id, target.start, target.as_of_date, stamp
         )
-        if not season_stamp_published(session, land_id, signature):
+        if not target_already_published(session, land_id, target.season_id, signature):
             return True
     return False
 
@@ -339,7 +384,7 @@ def replay_seasons_from_stored(
         signature = season_stamp_signature(
             target.season_id, target.start, target.as_of_date, stamp
         )
-        if season_stamp_published(session, land.land_id, signature):
+        if target_already_published(session, land.land_id, target.season_id, signature):
             skipped.append(target.season_id)
             continue
         bundle = load_stored_bundle(
@@ -349,14 +394,31 @@ def replay_seasons_from_stored(
         bundle = bind_bundle_to_target(bundle, target, windows)
         # load_stored_bundle 已把 as_of 卡到窗末；进行中的季窗末日就是今天。
         result = evaluate_bundle(bundle)
-        persist_bundle(session, result)
-        register_season_stamp(session, land.land_id, target.season_id, signature, now)
+        published_id = result.get("season_id") or UNKNOWN_SEASON
+        if published_id != target.season_id:
+            # 未按目标季发布时不得打戳，否则会挡住后续补偿。
+            published.append(
+                {
+                    "season_id": published_id,
+                    "kind": target.kind,
+                    "as_of_date": target.as_of_date.isoformat(),
+                    "event_count": 0,
+                    "status": "season_mismatch",
+                }
+            )
+            continue
+        persisted = persist_bundle(session, result)
+        if season_has_published_events(session, land.land_id, target.season_id):
+            register_season_stamp(
+                session, land.land_id, target.season_id, signature, now
+            )
         published.append(
             {
-                "season_id": result.get("season_id") or target.season_id,
+                "season_id": published_id,
                 "kind": target.kind,
                 "as_of_date": target.as_of_date.isoformat(),
                 "event_count": len(result.get("events") or []),
+                "persist": persisted.get("status"),
             }
         )
     return {"published": published, "skipped": skipped}
