@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import unittest
 import uuid
-from datetime import date, datetime, time, timezone
-from zoneinfo import ZoneInfo
+from datetime import date, datetime, time
+from dataclasses import replace
 
 from sqlalchemy import create_engine
 from sqlalchemy.dialects.postgresql import JSONB, UUID
@@ -24,11 +24,13 @@ from app.models.tables import LandParcel
 from app.services.land_risk.evaluate import BundleInput, SHANGHAI, evaluate_bundle
 from app.services.land_risk.persist import persist_bundle
 from app.services.land_risk.reads import risk_history, risk_summary
-from app.services.land_risk.stored_observations import enrich_bundle_from_products
+from app.services.land_risk.stored_observations import enrich_bundle_from_products, merge_stored_bundle
+from app.services.land_risk.season_replay import register_season_stamp, target_already_published
 from app.services.land_risk.types import (
     FieldObservation,
     OpticalWindow,
     PlantingRecord,
+    PondingInput,
     QualityInput,
 )
 
@@ -274,6 +276,64 @@ class Phase12StoredPipelineTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(item["season"]["season_id"], "optical:2024-07-01")
             self.assertEqual(item["season"]["start_date"], "2024-07-01")
             self.assertEqual(item["season"]["end_date"], "2024-08-15")
+
+    def test_replay_stamp_reopens_a_previously_published_algorithm_version(self):
+        start, end = date(2024, 7, 1), date(2024, 7, 30)
+        as_of = datetime.combine(end, time.max, SHANGHAI)
+        bundle = BundleInput("33118", as_of, optical_windows=[OpticalWindow(start, end)])
+        result = evaluate_bundle(bundle)
+        persist_bundle(self.session, result)
+        signature = "season-replay:unchanged-products"
+        self.session.add(LandRiskJob(
+            id=uuid.uuid4(), land_id=bundle.land_id, season_id=result["season_id"],
+            capability=result["capability"], algorithm_version="land-risk-phase2-v1",
+            input_signature=signature, status="completed", available_at=as_of, updated_at=as_of,
+        ))
+        self.session.flush()
+        self.assertFalse(target_already_published(self.session, bundle.land_id, result["season_id"], signature))
+        register_season_stamp(self.session, bundle.land_id, result["season_id"], signature, as_of)
+        self.assertTrue(target_already_published(self.session, bundle.land_id, result["season_id"], signature))
+
+    def test_replay_uses_masks_of_the_selected_season_not_newer_images(self):
+        start, end = date(2024, 7, 1), date(2024, 8, 30)
+        as_of = datetime.combine(end, time.max, SHANGHAI)
+        dates = [date(2024, 7, 20), date(2024, 7, 26), end.replace(day=27), end.replace(day=29)]
+        left = [[0.2, 0.6], [0.62, 0.63]]
+        right = [[0.62, 0.6], [0.63, 0.2]]
+        scenes = [
+            {"date": day, "scene_id": chr(65+i), "pixel_data": _grid(pixels)}
+            for i, (day, pixels) in enumerate(zip(dates, [left, right, left, left]))
+        ]
+        bundle = BundleInput(
+            "33118", as_of,
+            observations=[self._obs(scene["date"], 0.6, 0.2, scene["scene_id"]) for scene in scenes],
+            records=[PlantingRecord("夏玉米", start, end)],
+        )
+        result = evaluate_bundle(enrich_bundle_from_products(bundle, s2_scenes=scenes))
+        replay = result["patch_replay"]
+        self.assertEqual(replay["earlier_date"], "2024-07-20")
+        self.assertEqual(replay["later_date"], "2024-07-26")
+        self.assertEqual(replay["iou"], 0)
+        self.assertFalse(replay["stable"])
+
+    async def test_explicit_ponding_is_not_replaced_by_the_same_automatic_event(self):
+        start, end = date(2024, 7, 1), date(2024, 8, 15)
+        as_of = datetime.combine(end, time.max, SHANGHAI)
+        rainfall = PondingInput(date(2024, 7, 16), date(2024, 7, 16))
+        confirmed = replace(
+            rainfall, inundation_confirmed=True, optical_date=date(2024, 7, 20),
+            has_qualified_optical_within_7d=True,
+        )
+        base = BundleInput("33118", as_of, optical_windows=[OpticalWindow(start, end)])
+        bundle = merge_stored_bundle(replace(base, ponding=confirmed), replace(base, ponding_events=[rainfall]))
+        result = evaluate_bundle(bundle)
+        self.assertEqual(len(result["ponding_events"]), 1)
+        persist_bundle(self.session, result)
+        self.session.commit()
+        summary = await risk_summary(_AsyncSession(self.session), "33118", "10", result["season_id"])
+        event = next(e for e in summary["events"] if e["risk_type"] == "post_rain_ponding")
+        self.assertEqual(event["card_status"], "observed_anomaly")
+        self.assertEqual(event["revision_no"], 1)
 
 
 if __name__ == "__main__":

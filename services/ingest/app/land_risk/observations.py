@@ -111,12 +111,9 @@ def build_risk_observations(source: dict[str, Any] | None) -> dict[str, Any] | N
     if computed:
         for key in (
             "rain_windows",
-            "patch_iou",
-            "common_coverage_fraction",
             "greenup",
             "emergence",
             "fingerprint",
-            "ponding",
             "ponding_events",
             "moisture",
             "wind_events",

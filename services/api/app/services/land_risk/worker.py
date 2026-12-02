@@ -16,6 +16,12 @@ from agric_satellite_analysis_common.agri_classify import (
     is_official_optical_product,
     lonlat_clear_fraction,
 )
+from agric_satellite_analysis_common.land_risk_stored import (
+    FINGERPRINT_PEAK_DAYS,
+    PONDING_BASELINE_MAX_DAYS,
+    PONDING_OBSERVE_DAYS,
+    rain_windows,
+)
 from agric_satellite_analysis_common.lonlat_pixels import extract_pixels
 from agric_satellite_analysis_common.phenology import infer_phenology, number
 from app.core.database_sync import SyncSession
@@ -30,6 +36,7 @@ from app.services.land_risk.constants import (
 )
 from app.services.land_risk.evaluate import BundleInput, SHANGHAI
 from app.services.land_risk.seasons import attribute_seasons, current_season
+from app.services.land_risk.stored_observations import enrich_bundle_from_products, fingerprint_context
 from app.services.land_risk.types import (
     FieldObservation,
     OpticalWindow,
@@ -60,7 +67,7 @@ _METADATA_SQL = """
 _PIXELS_SQL = text("""
     SELECT date, scene_id, pixel_data
     FROM agric_satellite.parcel_scene_products
-    WHERE land_id = :land AND sensor = 'S2' AND date BETWEEN :start AND :end
+    WHERE land_id = :land AND sensor = 'S2' AND (date BETWEEN :start AND :end OR date = ANY(CAST(:peak_days AS date[])))
       AND ingested_at <= :known_at AND (acquired_at IS NULL OR acquired_at <= :as_of)
 """)
 _S1_SQL = text("""
@@ -68,7 +75,7 @@ _S1_SQL = text("""
            pixel_data->>'relative_orbit' AS relative_orbit,
            pixel_data->>'stac_item_id' AS acquisition_id
     FROM agric_satellite.parcel_scene_products
-    WHERE land_id = :land AND sensor = 'S1' AND date BETWEEN :start AND :end
+    WHERE land_id = :land AND sensor = 'S1' AND date = ANY(CAST(:radar_days AS date[]))
       AND ingested_at <= :known_at AND (acquired_at IS NULL OR acquired_at <= :as_of)
     ORDER BY date, scene_id
 """)
@@ -77,6 +84,7 @@ _WEATHER_SQL = text("""
            created_at, updated_at
     FROM agric_satellite.weather_daily
     WHERE land_id = :land AND date BETWEEN :start AND :end
+      AND COALESCE(updated_at, created_at) <= :known_at
     ORDER BY date
 """)
 
@@ -220,7 +228,7 @@ def _stored_plans(
 
 
 def _scene_observation(
-    row: dict, pixel_data: dict, as_of: datetime
+    row: dict, pixels: list[dict], as_of: datetime
 ) -> tuple[FieldObservation, QualityInput]:
     scene_id = row["scene_id"]
     decloud = is_decloud_product(row["source"], scene_id)
@@ -228,7 +236,6 @@ def _scene_observation(
     observed = row["acquired_at"] or datetime.combine(
         row["date"], datetime.min.time(), SHANGHAI
     )
-    pixels = extract_pixels(pixel_data)
     values = []
     if not decloud:
         for pixel in pixels:
@@ -287,6 +294,7 @@ def load_stored_bundle(
     as_of: datetime,
     *,
     window: tuple[date, date] | None = None,
+    season_id: str | None = None,
 ) -> BundleInput:
     """从已经持久化的 S2 元数据和地块像元重建证据，缺少的空间对照保持未知。"""
     known_at = as_of
@@ -297,8 +305,17 @@ def load_stored_bundle(
     else:
         end = as_of.astimezone(SHANGHAI).date()
         start = end - timedelta(days=_HISTORY_DAYS)
-    # 指纹和历史对照需要跨季像元；评估切片仍由 observation_start 限制。
-    query_start = min(start, end - timedelta(days=_HISTORY_DAYS))
+    records = []
+    sow = land.autumn_sowing_date
+    if sow and sow <= end:
+        records.append(PlantingRecord("冬小麦", sow, None))
+    plans = _stored_plans(session, land.land_id, known_at)
+    historical_starts = [
+        plan.sow_date for plan in plans
+        if plan.crop and plan.sow_date and plan.harvest_date and plan.harvest_date <= end
+    ]
+    # 长期历史只读物候元数据，后面按同作物的峰值日期读取必要像元。
+    query_start = min(start, end - timedelta(days=_HISTORY_DAYS), *historical_starts)
     query = {
         "land": land.land_id,
         "start": query_start,
@@ -312,58 +329,67 @@ def load_stored_bundle(
         OpticalWindow(
             datetime.fromisoformat(win["start_date"]).date(),
             datetime.fromisoformat(win["end_date"]).date(),
-            peak=datetime.fromisoformat(win["peak_date"]).date(),
+            peak=date.fromisoformat(win["peak_date"]) if win.get("peak_date") else None,
         )
         for win in infer_phenology(
             official_points(rows, include_phenology_candidates=True),
-            start=start,
+            start=query_start,
             end=end,
         )["windows"]
         if win["start_date"] and win["end_date"]
     ]
-    records = []
-    sow = land.autumn_sowing_date
-    if sow and sow <= end:
-        records.append(PlantingRecord("冬小麦", sow, None))
-    plans = _stored_plans(session, land.land_id, known_at)
-
-    # 长历史只读取元数据推物候，逐景像元只读当前作季的最近窗口。
-    active = current_season(attribute_seasons(records, plans, optical), end)
-    if window is None:
-        query["start"] = max(
-            end - timedelta(days=_RECENT_DAYS),
-            datetime.fromisoformat(active["start_date"]).date() if active else start,
+    attribution = attribute_seasons(records, plans, optical)
+    active = current_season(attribution, end, season_id)
+    pixel_start = start if window else (
+        date.fromisoformat(active["start_date"]) if active else end - timedelta(days=_RECENT_DAYS)
+    )
+    _, comparable = fingerprint_context(attribution, active, optical, end)
+    radius = timedelta(days=FINGERPRINT_PEAK_DAYS)
+    peak_days = sorted({
+        row["date"] for row in rows
+        if row["date"] < pixel_start and any(
+            max(season["start"], season["peak"] - radius) <= row["date"]
+            <= min(season["end"], season["peak"] + radius)
+            for season in comparable
         )
-    # 一期斑块与二期积水/水分/指纹需要更长的像元历史，不能只读近 90 天。
-    pixel_start = min(query["start"], end - timedelta(days=_HISTORY_DAYS))
-    pixel_query = {**query, "start": pixel_start}
-    meta = {
-        (row["date"], row["scene_id"]): row
-        for row in rows
-        if row["date"] >= pixel_start
-    }
+    })
+    pixel_query = {**query, "start": pixel_start, "peak_days": peak_days}
+    meta = {(row["date"], row["scene_id"]): row for row in rows}
     observations, quality = [], []
     s2_scenes = []
     result = session.execute(_PIXELS_SQL.execution_options(yield_per=1), pixel_query)
     for row in result.mappings():
         scene = meta.get((row["date"], row["scene_id"]))
         if scene:
-            observation, item = _scene_observation(scene, row["pixel_data"], as_of)
-            observations.append(observation)
-            quality.append(item)
+            pixel_data = row["pixel_data"] or {}
+            pixels = extract_pixels(pixel_data)
+            observation, item = _scene_observation(scene, pixels, as_of)
+            if row["date"] >= pixel_start:
+                observations.append(observation)
+                quality.append(item)
             s2_scenes.append(
                 {
                     "date": row["date"],
                     "scene_id": row["scene_id"],
-                    "pixel_data": row["pixel_data"],
-                    "acquired_at": scene.get("acquired_at"),
-                    "ingested_at": scene.get("ingested_at"),
-                    "source": scene.get("source"),
-                    "qualified": observation.qualified,
+                    "acquisition_id": scene["acquisition_id"],
+                    "pixels": pixels,
+                    "pixel_data": {"analysis_grid": pixel_data.get("analysis_grid")},
+                    "qualified": observation.qualified and not observation.is_decloud,
                 }
             )
-    s1_scenes = [dict(row) for row in session.execute(_S1_SQL, pixel_query).mappings()]
-    weather = [dict(row) for row in session.execute(_WEATHER_SQL, pixel_query).mappings()]
+    weather_query = {**query, "start": pixel_start - timedelta(days=14)}
+    weather = [dict(row) for row in session.execute(_WEATHER_SQL, weather_query).mappings()]
+    radar_days = set()
+    # 雷达像元只读本季降雨事件的前后窗口，普通晴天不用展开入库像元。
+    for rain in rain_windows(weather):
+        first, last = date.fromisoformat(rain["start"]), date.fromisoformat(rain["end"])
+        if not pixel_start <= first <= last <= end:
+            continue
+        radar_days.update(first - timedelta(days=i) for i in range(1, PONDING_BASELINE_MAX_DAYS + 1))
+        radar_days.update(last + timedelta(days=i) for i in range(1, min(PONDING_OBSERVE_DAYS, (end - last).days) + 1))
+    s1_scenes = [
+        dict(row) for row in session.execute(_S1_SQL, {**query, "radar_days": sorted(radar_days)}).mappings()
+    ] if radar_days else []
     bundle = BundleInput(
         land.land_id,
         as_of,
@@ -372,13 +398,12 @@ def load_stored_bundle(
         records=records,
         plans=plans,
         optical_windows=optical,
+        season_id=season_id,
         availability_cutoff=known_at if window else None,
         observation_start=window[0] if window else None,
     )
-    from app.services.land_risk.stored_observations import enrich_bundle_from_products
-
     return enrich_bundle_from_products(
-        bundle, s2_scenes=s2_scenes, s1_scenes=s1_scenes, weather=weather
+        bundle, s2_scenes=s2_scenes, s1_scenes=s1_scenes, weather=weather, analysis_start=pixel_start
     )
 
 

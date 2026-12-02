@@ -360,7 +360,7 @@ def evaluate_and_persist(
         if observation_start is not None:
             end_day = end.astimezone(SHANGHAI).date() if getattr(end, "tzinfo", None) else end.date()
             window = (observation_start, end_day)
-        stored = load_stored_bundle(session, land, payload.as_of, window=window)
+        stored = load_stored_bundle(session, land, payload.as_of, window=window, season_id=payload.season_id)
         payload = merge_stored_bundle(payload, stored)
         if payload.observation_start is None:
             payload.observation_start = observation_start

@@ -9,17 +9,20 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import date, datetime, timedelta
-from math import isfinite
-from typing import Any, Iterable, Mapping, Sequence
+from math import cos, floor, hypot, isfinite, radians
+from typing import Any, Mapping, Sequence
 
 from agric_satellite_analysis_common.agri_classify import parse_s1_relative_orbit
 from agric_satellite_analysis_common.lonlat_pixels import extract_pixels
 from agric_satellite_analysis_common.phenology import number
 
-# 与 API land_risk.constants 中 phase2-v1 工作口径对齐，测试会核对。
+# 与 API land_risk.constants 中 工作口径对齐，测试会核对。
 INTRAFIELD_P10_LAG = 0.15
 MIN_COMMON_COVERAGE = 0.50
 PONDING_OBSERVE_DAYS = 7
+PONDING_BASELINE_MAX_DAYS = 24
+FIELD_GREENED_SAVI = 0.20
+MATCH_IOU = 0.30
 PONDING_RAIN_DAILY_MM = 25.0
 PONDING_RAIN_3DAY_MM = 40.0
 MNDWI_WATER = 0.20
@@ -27,6 +30,7 @@ GREENUP_MIN_SPRING_OBS = 2
 EMERGENCE_WINDOW_START_DAYS = 25
 EMERGENCE_WINDOW_END_DAYS = 35
 FINGERPRINT_MIN_SEASONS = 3
+FINGERPRINT_PEAK_DAYS = 14
 FINGERPRINT_RATIO = 0.75
 # ADR-0030 标称分析格网；若产品带 analysis_grid.cell_size_m 则用实际间距。
 NOMINAL_CELL_M = 10.0
@@ -50,7 +54,7 @@ def _as_iso(value: date | datetime | str | None) -> str | None:
     return day.isoformat() if day else None
 
 
-def cell_area_ha(pixel_data: Mapping[str, Any] | None) -> float:
+def _cell_spacing(pixel_data: Mapping[str, Any] | None) -> tuple[float, float]:
     """按产品分析格网计算单格面积；缺元数据时用 ADR-0030 的 10 m 标称格。"""
     grid = pixel_data.get("analysis_grid") if isinstance(pixel_data, Mapping) else None
     size = grid.get("cell_size_m") if isinstance(grid, Mapping) else None
@@ -61,8 +65,13 @@ def cell_area_ha(pixel_data: Mapping[str, Any] | None) -> float:
         except (TypeError, ValueError):
             x = y = 0.0
         if x > 0 and y > 0 and isfinite(x) and isfinite(y):
-            return (x * y) / 10000.0
-    return (NOMINAL_CELL_M * NOMINAL_CELL_M) / 10000.0
+            return x, y
+    return NOMINAL_CELL_M, NOMINAL_CELL_M
+
+
+def cell_area_ha(pixel_data: Mapping[str, Any] | None) -> float:
+    x, y = _cell_spacing(pixel_data)
+    return x * y / 10000.0
 
 
 def clear_index_values(pixels: Sequence[Mapping[str, Any]], key: str) -> list[float]:
@@ -85,19 +94,6 @@ def _median(values: Sequence[float]) -> float | None:
     if len(ordered) % 2:
         return ordered[mid]
     return (ordered[mid - 1] + ordered[mid]) / 2
-
-
-def _p10(values: Sequence[float]) -> float | None:
-    if not values:
-        return None
-    ordered = sorted(values)
-    if len(ordered) == 1:
-        return ordered[0]
-    rank = 0.1 * (len(ordered) - 1)
-    lo = int(rank)
-    hi = min(lo + 1, len(ordered) - 1)
-    frac = rank - lo
-    return ordered[lo] * (1 - frac) + ordered[hi] * frac
 
 
 def _pixel_key(pixel: Mapping[str, Any]) -> tuple[float, float] | None:
@@ -129,38 +125,56 @@ def _low_pixels(
     return low
 
 
-def _connected_largest(pixels: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-    keys = [_pixel_key(p) for p in pixels]
-    points = [(p, k) for p, k in zip(pixels, keys) if k is not None]
-    if not points:
+def _connected_largest(
+    pixels: Sequence[Mapping[str, Any]], pixel_data: Mapping[str, Any] | None
+) -> list[Mapping[str, Any]]:
+    lookup = {key: pixel for pixel in pixels if (key := _pixel_key(pixel))}
+    if not lookup:
         return []
-    lons = sorted({k[0] for _, k in points})
-    lats = sorted({k[1] for _, k in points})
-    lon_i = {v: i for i, v in enumerate(lons)}
-    lat_i = {v: i for i, v in enumerate(lats)}
-    lookup = {(lon_i[k[0]], lat_i[k[1]]): p for p, k in points}
-    seen: set[tuple[int, int]] = set()
-    best: list[Mapping[str, Any]] = []
-    for start in list(lookup):
-        if start in seen:
+    lon, lat = next(iter(lookup))
+    lon_scale = 111320 * cos(radians(lat))
+    # 历史产品没有格网原点或行列号，用格网对角线约束邻距，避免跨过缺失像元连片。
+    radius = hypot(*_cell_spacing(pixel_data)) * 1.05
+    locations = {
+        key: ((key[0] - lon) * lon_scale, (key[1] - lat) * 111320)
+        for key in lookup
+    }
+    buckets = defaultdict(list)
+    for key, (x, y) in locations.items():
+        buckets[floor(x / radius), floor(y / radius)].append(key)
+    unseen = set(lookup)
+    best = []
+    for start in lookup:
+        if start not in unseen:
             continue
+        unseen.remove(start)
         stack = [start]
-        component: list[Mapping[str, Any]] = []
-        seen.add(start)
+        component = []
         while stack:
-            x, y = stack.pop()
-            component.append(lookup[(x, y)])
-            for dx in (-1, 0, 1):
-                for dy in (-1, 0, 1):
-                    if dx == 0 and dy == 0:
-                        continue
-                    nxt = (x + dx, y + dy)
-                    if nxt in lookup and nxt not in seen:
-                        seen.add(nxt)
-                        stack.append(nxt)
+            key = stack.pop()
+            x, y = locations[key]
+            i, j = floor(x / radius), floor(y / radius)
+            component.append(lookup[key])
+            for di in (-1, 0, 1):
+                for dj in (-1, 0, 1):
+                    for neighbor in buckets.get((i + di, j + dj), ()):
+                        nx, ny = locations[neighbor]
+                        if neighbor in unseen and (nx - x) ** 2 + (ny - y) ** 2 <= radius ** 2:
+                            unseen.remove(neighbor)
+                            stack.append(neighbor)
         if len(component) > len(best):
             best = component
     return best
+
+
+def _clear_keys(pixels: Sequence[Mapping[str, Any]], index: str) -> set[tuple[float, float]]:
+    return {
+        key for pixel in pixels
+        if (key := _pixel_key(pixel)) is not None
+        and pixel.get("clear") in (1, "1", True)
+        and (value := number(pixel.get(index, pixel.get(index.lower())))) is not None
+        and -1 <= value <= 1
+    }
 
 
 def patch_from_pixels(
@@ -178,7 +192,7 @@ def patch_from_pixels(
     low = _low_pixels(pixels, key=key, median=med)
     if not low:
         return None
-    core = _connected_largest(low) or list(low)
+    core = _connected_largest(low, pixel_data)
     area = len(core) * cell_area_ha(pixel_data)
     coords = []
     for pixel in core:
@@ -194,12 +208,8 @@ def patch_from_pixels(
             "type": "MultiPoint",
             "coordinates": coords,
         },
-        "low_keys": [_pixel_key(p) for p in core if _pixel_key(p)],
-        "clear_keys": [
-            _pixel_key(p)
-            for p in pixels
-            if p.get("clear") in (1, "1", True) and _pixel_key(p)
-        ],
+        "low_keys": [tuple(pair) for pair in coords],
+        "clear_keys": sorted(_clear_keys(pixels, key.upper())),
     }
 
 
@@ -218,6 +228,10 @@ def common_coverage_and_iou(
     if union:
         coverage = len(a & b) / len(union)
     iou = None
+    # 云遮挡的格点没有对照证据，只在两期共同有效区域内算 IoU。
+    common = a & b
+    low_a &= common
+    low_b &= common
     low_union = low_a | low_b
     if low_union:
         iou = len(low_a & low_b) / len(low_union)
@@ -230,57 +244,38 @@ def rain_windows(
     daily_mm: float = PONDING_RAIN_DAILY_MM,
     three_day_mm: float = PONDING_RAIN_3DAY_MM,
 ) -> list[dict[str, Any]]:
-    rows: list[tuple[date, float]] = []
+    amounts = {}
     for item in weather:
         day = _as_date(item.get("date"))
         amount = number(item.get("precipitation_sum"))
-        if day is None or amount is None or amount < 0:
-            continue
-        rows.append((day, float(amount)))
-    rows.sort()
-    if not rows:
-        return []
-    amounts = {day: mm for day, mm in rows}
-    days = [day for day, _ in rows]
-    flagged: set[date] = set()
-    for i, day in enumerate(days):
-        if amounts[day] >= daily_mm:
-            flagged.add(day)
-        window = [d for d in days if day - timedelta(days=2) <= d <= day]
-        if sum(amounts[d] for d in window) >= three_day_mm:
-            flagged.update(window)
-    if not flagged:
-        return []
-    ordered = sorted(flagged)
-    windows: list[dict[str, Any]] = []
-    start = prev = ordered[0]
-    total = amounts.get(start, 0.0)
-    peak = total
-    for day in ordered[1:]:
-        if day == prev + timedelta(days=1):
-            prev = day
-            total += amounts.get(day, 0.0)
-            peak = max(peak, amounts.get(day, 0.0))
-            continue
-        windows.append(
-            {
-                "start": start.isoformat(),
-                "end": prev.isoformat(),
-                "amount_mm": round(total, 2),
-                "peak_mm": round(peak, 2),
-            }
-        )
-        start = prev = day
-        total = amounts.get(day, 0.0)
-        peak = total
-    windows.append(
-        {
+        if day is not None and amount is not None and amount >= 0:
+            amounts[day] = float(amount)
+    spans = []
+    # 只用实际降雨日作区间端点，雨段中间有一天停雨仍可满足三天累计条件。
+    for day, amount in amounts.items():
+        if amount >= daily_mm:
+            spans.append((day, day))
+        wet_days = [
+            candidate for i in range(3)
+            if amounts.get(candidate := day - timedelta(days=i), 0) > 0
+        ]
+        if wet_days and sum(amounts[d] for d in wet_days) >= three_day_mm:
+            spans.append((wet_days[-1], wet_days[0]))
+    merged = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1] + timedelta(days=1):
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    windows = []
+    for start, end in merged:
+        rain = [amounts.get(start + timedelta(days=i), 0) for i in range((end - start).days + 1)]
+        windows.append({
             "start": start.isoformat(),
-            "end": prev.isoformat(),
-            "amount_mm": round(total, 2),
-            "peak_mm": round(peak, 2),
-        }
-    )
+            "end": end.isoformat(),
+            "amount_mm": round(sum(rain), 2),
+            "peak_mm": round(max(rain), 2),
+        })
     return windows
 
 
@@ -319,7 +314,9 @@ def _qualified_s2(scenes: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         day = _as_date(scene.get("date"))
         if day is None:
             continue
-        pixels = extract_pixels(scene.get("pixel_data") or {})
+        pixels = scene.get("pixels")
+        if pixels is None:
+            pixels = extract_pixels(scene.get("pixel_data") or {})
         item = dict(scene)
         item["date"] = day
         item["pixels"] = pixels
@@ -344,36 +341,6 @@ def _pick_s2_after(
     return None
 
 
-def _pick_s1(
-    scenes: Sequence[Mapping[str, Any]],
-    *,
-    before: date | None = None,
-    after: date | None = None,
-    last: date | None = None,
-    orbit: int | None = None,
-) -> dict[str, Any] | None:
-    candidates = []
-    for scene in scenes:
-        day = _as_date(scene.get("date"))
-        if day is None:
-            continue
-        if before is not None and not day < before:
-            continue
-        if after is not None and not day > after:
-            continue
-        if last is not None and day > last:
-            continue
-        if orbit is not None and _s1_orbit(scene) != orbit:
-            continue
-        if _s1_median_vv(scene.get("pixel_data")) is None:
-            continue
-        candidates.append((day, scene))
-    if not candidates:
-        return None
-    candidates.sort(key=lambda item: item[0])
-    return candidates[-1][1] if before is not None and after is None else candidates[0][1]
-
-
 def build_ponding_events(
     *,
     weather: Sequence[Mapping[str, Any]],
@@ -384,6 +351,16 @@ def build_ponding_events(
     events: list[dict[str, Any]] = []
     optical = _qualified_s2(s2_scenes)
     rains = rain_windows(weather)
+    if not rains:
+        return []
+    radar = []
+    for scene in s1_scenes:
+        day = _as_date(scene.get("date"))
+        orbit = _s1_orbit(scene)
+        vv = _s1_median_vv(scene.get("pixel_data"))
+        if day is not None and orbit is not None and vv is not None:
+            radar.append((day, orbit, vv))
+    radar.sort()
     for rain in rains:
         rain_start = date.fromisoformat(rain["start"])
         rain_end = date.fromisoformat(rain["end"])
@@ -408,14 +385,24 @@ def build_ponding_events(
                 >= MNDWI_WATER
             ]
             if water_pixels:
-                core = _connected_largest(water_pixels) or water_pixels
+                core = _connected_largest(water_pixels, post_s2.get("pixel_data"))
                 coords = [list(k) for k in (_pixel_key(p) for p in core) if k]
                 water_area = round(len(core) * cell_area_ha(post_s2.get("pixel_data")), 4)
                 if coords:
                     water_geo = {"type": "MultiPoint", "coordinates": coords}
-        s1_post = _pick_s1(s1_scenes, after=rain_end, last=last)
-        post_orbit = _s1_orbit(s1_post) if s1_post else None
-        s1_pre = _pick_s1(s1_scenes, before=rain_start, orbit=post_orbit) if s1_post else None
+        s1_pre = s1_post = None
+        # 雨前同轨基线最多回看 24 天（两次 12 天重复周期），过旧的散射变化不能归因于这场雨。
+        baseline_start = rain_start - timedelta(days=PONDING_BASELINE_MAX_DAYS)
+        for post in radar:
+            if not rain_end < post[0] <= last:
+                continue
+            pre = next((
+                row for row in reversed(radar)
+                if baseline_start <= row[0] < rain_start and row[1] == post[1]
+            ), None)
+            if pre is not None:
+                s1_pre, s1_post = pre, post
+                break
         receding = False
         recovery_date = None
         recovery_slope = None
@@ -450,13 +437,11 @@ def build_ponding_events(
                 "optical_date": optical_date.isoformat() if optical_date else None,
                 "mndwi_median": mndwi_median,
                 "mndwi_water_fraction": mndwi_frac,
-                "s1_pre_date": _as_iso(s1_pre.get("date") if s1_pre else None),
-                "s1_post_date": _as_iso(s1_post.get("date") if s1_post else None),
-                "s1_pre_vv_db": _s1_median_vv(s1_pre.get("pixel_data") if s1_pre else None),
-                "s1_post_vv_db": _s1_median_vv(s1_post.get("pixel_data") if s1_post else None),
-                "s1_same_orbit": bool(
-                    s1_pre and s1_post and post_orbit is not None and _s1_orbit(s1_pre) == post_orbit
-                ),
+                "s1_pre_date": _as_iso(s1_pre[0] if s1_pre else None),
+                "s1_post_date": _as_iso(s1_post[0] if s1_post else None),
+                "s1_pre_vv_db": s1_pre[2] if s1_pre else None,
+                "s1_post_vv_db": s1_post[2] if s1_post else None,
+                "s1_same_orbit": s1_pre is not None,
                 "inundation_confirmed": False,
                 "inundation_area_ha": water_area,
                 "inundation_geojson": water_geo,
@@ -585,13 +570,16 @@ def build_emergence(
         }
     window_start = sow_date + timedelta(days=EMERGENCE_WINDOW_START_DAYS)
     window_end = sow_date + timedelta(days=EMERGENCE_WINDOW_END_DAYS)
-    optical = []
+    by_day = {}
     for scene in _qualified_s2(s2_scenes):
-        if not window_start <= scene["date"] <= min(window_end, as_of):
+        day = scene["date"]
+        if not window_start <= day <= min(window_end, as_of):
             continue
-        # 规则按 SAVI 判定整田见绿；产品没有 SAVI 时不得用 NDVI 冒充。
-        if clear_index_values(scene["pixels"], "SAVI") or clear_index_values(scene["pixels"], "savi"):
-            optical.append(scene)
+        # 同日不同处理版本是一轮观测，只取 SAVI 有效覆盖更好的版本。
+        values = clear_index_values(scene["pixels"], "SAVI")
+        if values and len(values) > len(by_day.get(day, (None, ()))[1]):
+            by_day[day] = (scene, values)
+    optical = [by_day[day] for day in sorted(by_day)]
     if not optical:
         return {
             "sow_date": sow_date.isoformat(),
@@ -604,27 +592,34 @@ def build_emergence(
             "obs_count": 0,
             "date": None,
         }
-    optical.sort(key=lambda item: item["date"])
-    latest = optical[-1]
-    values = clear_index_values(latest["pixels"], "SAVI") or clear_index_values(
-        latest["pixels"], "savi"
-    )
+    latest, values = optical[-1]
     median = _median(values)
+    greened = median >= FIELD_GREENED_SAVI
     patch = patch_from_pixels(latest["pixels"], latest.get("pixel_data"), key="SAVI", median=median)
-    if patch is None:
-        patch = patch_from_pixels(latest["pixels"], latest.get("pixel_data"), key="savi", median=median)
+    persistent = False
+    if greened and patch and len(optical) >= 2:
+        previous, previous_values = optical[-2]
+        previous_id = previous.get("acquisition_id") or previous.get("scene_id")
+        latest_id = latest.get("acquisition_id") or latest.get("scene_id")
+        previous_median = _median(previous_values)
+        if previous_median >= FIELD_GREENED_SAVI and (not previous_id or previous_id != latest_id):
+            earlier_patch = patch_from_pixels(
+                previous["pixels"], previous.get("pixel_data"), key="SAVI", median=previous_median
+            )
+            coverage, iou = common_coverage_and_iou(earlier_patch, patch)
+            persistent = (coverage or 0) >= MIN_COMMON_COVERAGE and (iou or 0) >= MATCH_IOU
     return {
         "sow_date": sow_date.isoformat(),
         "window_start": window_start.isoformat(),
         "window_end": window_end.isoformat(),
         "window_estimated": False,
-        "field_greened": False,
+        "field_greened": greened,
         "field_median": median,
         "index_name": "savi",
         "patch_area_ha": (patch or {}).get("patch_area_ha"),
         "patch_geojson": (patch or {}).get("patch_geojson"),
         "patch_label": (patch or {}).get("patch_label"),
-        "persistent": len(optical) >= 2,
+        "persistent": persistent,
         "obs_count": len(optical),
         "date": latest["date"].isoformat(),
     }
@@ -635,40 +630,39 @@ def build_fingerprint(
     s2_scenes: Sequence[Mapping[str, Any]],
     optical_windows: Sequence[Mapping[str, Any]],
     as_of: date,
+    crop_label: str | None = None,
 ) -> dict[str, Any] | None:
-    usable: list[tuple[str, set[tuple[float, float]], set[tuple[float, float]]]] = []
-    season_ids: list[str] = []
+    usable = {}
+    pixel_data = None
+    crop = (crop_label or "").strip().casefold()
+    optical = _qualified_s2(s2_scenes)
     for window in optical_windows:
+        if not crop or (window.get("crop_label") or "").strip().casefold() != crop:
+            continue
         start = _as_date(window.get("start") or window.get("start_date"))
         end = _as_date(window.get("end") or window.get("end_date"))
         peak = _as_date(window.get("peak") or window.get("peak_date"))
-        if start is None or end is None or start > as_of:
+        if not (start and end and peak and start <= peak <= end <= as_of):
             continue
-        end = min(end, as_of)
         season_id = str(window.get("season_id") or f"optical:{start.isoformat()}")
-        scenes = [
-            scene
-            for scene in _qualified_s2(s2_scenes)
-            if start <= scene["date"] <= end and clear_index_values(scene["pixels"], "NDVI")
+        if season_id in usable:
+            continue
+        # 同作物已结束季用各自峰值附近的有效影像对齐，正常季也进入每个格点的分母。
+        candidates = [
+            scene for scene in optical
+            if start <= scene["date"] <= end
+            and abs((scene["date"] - peak).days) <= FINGERPRINT_PEAK_DAYS
         ]
-        if not scenes:
-            continue
-        if peak is not None:
-            scene = min(scenes, key=lambda item: abs((item["date"] - peak).days))
-        else:
-            mid = start + (end - start) / 2
-            scene = min(scenes, key=lambda item: abs((item["date"] - mid).days))
-        patch = patch_from_pixels(scene["pixels"], scene.get("pixel_data"))
-        if not patch:
-            continue
-        usable.append(
-            (
-                season_id,
-                {k for k in patch["low_keys"] if k},
-                {k for k in patch["clear_keys"] if k},
-            )
-        )
-        season_ids.append(season_id)
+        candidates.sort(key=lambda scene: (abs((scene["date"] - peak).days), scene["date"]))
+        for scene in candidates:
+            clear = _clear_keys(scene["pixels"], "NDVI")
+            if not clear or len(clear) / len(scene["pixels"]) < MIN_COMMON_COVERAGE:
+                continue
+            patch = patch_from_pixels(scene["pixels"], scene.get("pixel_data"))
+            usable[season_id] = (set((patch or {}).get("low_keys", [])), clear)
+            if pixel_data is None:
+                pixel_data = scene.get("pixel_data")
+            break
     n_seasons = len(usable)
     result = {
         "comparable_seasons": n_seasons,
@@ -676,13 +670,13 @@ def build_fingerprint(
         "core_area_ha": None,
         "core_fraction": None,
         "geojson": None,
-        "season_ids": tuple(season_ids),
+        "season_ids": tuple(usable),
     }
     if n_seasons < FINGERPRINT_MIN_SEASONS:
         return result
     counts: dict[tuple[float, float], int] = defaultdict(int)
     present: dict[tuple[float, float], int] = defaultdict(int)
-    for _, low, clear in usable:
+    for low, clear in usable.values():
         for key in clear:
             present[key] += 1
         for key in low:
@@ -695,12 +689,6 @@ def build_fingerprint(
     ]
     if not core_keys:
         return result
-    # 用任一场景的格网面积。
-    pixel_data = None
-    for scene in s2_scenes:
-        if scene.get("pixel_data"):
-            pixel_data = scene.get("pixel_data")
-            break
     area = round(len(core_keys) * cell_area_ha(pixel_data), 4)
     result.update(
         {
@@ -725,7 +713,7 @@ def observation_patches(s2_scenes: Sequence[Mapping[str, Any]]) -> dict[str, dic
             scene["pixels"], scene.get("pixel_data"), key="NDVI", median=_median(values)
         )
         if patch:
-            out[scene_id] = patch
+            out[scene_id] = {**patch, "observation_date": scene["date"].isoformat()}
     return out
 
 
@@ -739,47 +727,37 @@ def build_stored_observation_payload(
     as_of: date,
     season_id: str | None = None,
     crop_label: str | None = None,
+    analysis_start: date | None = None,
 ) -> dict[str, Any]:
     """构造可并入 evaluate bundle / 下载机 extras 的结构化观测。"""
     weather = list(weather or [])
     s1_scenes = list(s1_scenes or [])
-    patches = observation_patches(s2_scenes)
+    s2_scenes = _qualified_s2(s2_scenes)
+    current_s2 = [
+        scene for scene in s2_scenes
+        if (analysis_start is None or scene['date'] >= analysis_start) and scene['date'] <= as_of
+    ]
+    patches = observation_patches(current_s2)
     rain = rain_windows(weather)
     sow = None
     for rec in records or []:
         day = _as_date(rec.get("sow_date") or rec.get("sowing_date"))
-        if day and (sow is None or day > sow):
+        if day and day <= as_of and (sow is None or day > sow):
             sow = day
-    intra_dates = []
-    for scene in _qualified_s2(s2_scenes):
-        scene_id = str(scene.get("scene_id") or "")
-        patch = patches.get(scene_id)
-        if not patch:
-            continue
-        values = clear_index_values(scene["pixels"], "NDVI")
-        med, p10 = _median(values), _p10(values)
-        if med is not None and p10 is not None and med - p10 >= INTRAFIELD_P10_LAG:
-            intra_dates.append((scene["date"], scene_id, patch))
-    intra_dates.sort()
-    coverage, iou = (None, None)
-    if len(intra_dates) >= 2:
-        coverage, iou = common_coverage_and_iou(intra_dates[-2][2], intra_dates[-1][2])
     payload: dict[str, Any] = {
         "rain_windows": rain,
         "patches": patches,
-        "patch_iou": iou,
-        "common_coverage_fraction": coverage,
         "greenup": build_greenup(
-            s2_scenes=s2_scenes, as_of=as_of, season_id=season_id, crop_label=crop_label
+            s2_scenes=current_s2, as_of=as_of, season_id=season_id, crop_label=crop_label
         ),
-        "emergence": build_emergence(s2_scenes=s2_scenes, sow_date=sow, as_of=as_of),
+        "emergence": build_emergence(s2_scenes=current_s2, sow_date=sow, as_of=as_of),
         "fingerprint": build_fingerprint(
-            s2_scenes=s2_scenes, optical_windows=optical_windows or [], as_of=as_of
+            s2_scenes=s2_scenes, optical_windows=optical_windows or [], as_of=as_of, crop_label=crop_label
         ),
         "ponding_events": build_ponding_events(
-            weather=weather, s2_scenes=s2_scenes, s1_scenes=s1_scenes, as_of=as_of
+            weather=weather, s2_scenes=current_s2, s1_scenes=s1_scenes, as_of=as_of
         ),
-        "moisture": build_moisture(s2_scenes=s2_scenes, weather=weather, as_of=as_of),
+        "moisture": build_moisture(s2_scenes=current_s2, weather=weather, as_of=as_of),
         # 入库天气只有 wind_speed_10m_max，没有阵风 gust，不能用日最大风速冒充 13。
         "wind_events": [],
         "notes": {
@@ -789,8 +767,6 @@ def build_stored_observation_payload(
             "wind_gust": "weather_daily_has_wind_speed_10m_max_not_gust",
         },
     }
-    if payload["ponding_events"]:
-        payload["ponding"] = payload["ponding_events"][-1]
     return payload
 
 

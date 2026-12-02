@@ -10,6 +10,8 @@ from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from agric_satellite_analysis_common.land_risk_stored import common_coverage_and_iou
+
 from app.services.land_risk import copy as risk_copy
 from app.services.land_risk.constants import (
     ALGORITHM_VERSION,
@@ -100,7 +102,13 @@ class BundleInput:
 
 def _input_signature(payload: BundleInput) -> str:
     # 所有输入内容都参与去重，避免同一版本号下的新斑块、作季或质量被忽略。
-    values = asdict(payload)
+    observations = [
+        replace(obs, stored_patch_mask=None) if obs.stored_patch_mask else obs
+        for obs in payload.observations
+    ]
+    values = asdict(replace(payload, observations=observations))
+    for obs in values["observations"]:
+        obs.pop("stored_patch_mask", None)
     # 同一批产品在不同执行时刻重跑，仍使用相同的评估输入签名。
     values.pop("availability_cutoff", None)
     for key in (
@@ -289,11 +297,17 @@ def evaluate_bundle(payload: BundleInput) -> dict[str, Any]:
     if len(locatable_flags) >= 2:
         earlier = _flag_obs(observations, locatable_flags[-2])
         later = _flag_obs(observations, locatable_flags[-1])
+    pair_coverage, iou = payload.common_coverage_fraction, payload.patch_iou
+    if earlier and later and earlier.stored_patch_mask and later.stored_patch_mask:
+        pair_coverage, iou = common_coverage_and_iou(earlier.stored_patch_mask, later.stored_patch_mask)
+    elif (earlier and earlier.stored_patch_mask) or (later and later.stored_patch_mask):
+        # 混用报送和入库斑块时，不能把未绑定的重合度套给另一组影像。
+        pair_coverage, iou = None, None
     replay = assess_patch_replay(
         earlier,
         later,
-        iou=payload.patch_iou,
-        common_coverage_fraction=payload.common_coverage_fraction,
+        iou=iou,
+        common_coverage_fraction=pair_coverage,
     )
     usable_latest = next(
         (
@@ -323,6 +337,8 @@ def evaluate_bundle(payload: BundleInput) -> dict[str, Any]:
         observations=observations,
         quality=quality,
         rain_windows=rains,
+        patch_iou=iou,
+        common_coverage_fraction=pair_coverage,
         optical_windows=[
             win for win in payload.optical_windows if win.start <= as_of_date
         ],
@@ -382,16 +398,19 @@ def evaluate_bundle(payload: BundleInput) -> dict[str, Any]:
     item = payload.fingerprint
     if item and _available(item.available_at, known_at):
         fingerprint = with_moment(assess_fingerprint(item), item)
-    ponding_inputs = list(payload.ponding_events or [])
-    if payload.ponding is not None:
-        ponding_inputs = [payload.ponding] + [
-            item for item in ponding_inputs if item is not payload.ponding
-        ]
+    ponding_inputs = {}
+    # 同一场雨只发布一次，显式报送的现场证据优先于入库产品推算。
+    ordered_ponding = ([payload.ponding] if payload.ponding is not None else []) + list(payload.ponding_events)
+    for item in ordered_ponding:
+        if (start <= item.rain_start <= item.rain_end <= cutoff
+                and _available(item.available_at, known_at)):
+            key = (item.rain_start, item.rain_end)
+            previous = ponding_inputs.get(key)
+            if previous is None or (item.inundation_confirmed and not previous.inundation_confirmed):
+                ponding_inputs[key] = item
     ponding_results = [
         with_moment(assess_ponding(item, as_of=cutoff), item)
-        for item in ponding_inputs
-        if start <= item.rain_start <= item.rain_end <= cutoff
-        and _available(item.available_at, known_at)
+        for item in ponding_inputs.values()
     ]
     ponding = _pick_weather_result(ponding_results)
     moisture = None

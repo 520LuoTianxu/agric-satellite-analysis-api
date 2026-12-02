@@ -10,6 +10,8 @@ from typing import Any
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
+from agric_satellite_analysis_common.land_risk_stored import PONDING_BASELINE_MAX_DAYS
+
 from app.models.land_risk import LandRiskEvent, LandRiskJob, LandRiskRevision
 from uuid import uuid4
 from app.models.tables import LandParcel
@@ -17,6 +19,7 @@ from app.services.land_risk.constants import (
     ALGORITHM_VERSION,
     CAP_BUNDLE,
 )
+from app.services.land_risk.crop_context import same_crop_family
 from app.services.land_risk.evaluate import evaluate_bundle
 from app.services.land_risk.persist import persist_bundle
 from app.services.land_risk.seasons import attribute_seasons
@@ -107,27 +110,43 @@ def target_is_satisfied(
     return signature in published_stamps and season_id in seasons_with_events
 
 
-def product_stamp(session: Session, land_id: str, start: date, end: date) -> str:
-    """季评估窗内已入库卫星和天气的版本戳，供按季去重。"""
+def product_stamp(
+    session: Session, land_id: str, start: date, end: date, *,
+    previous_seasons: tuple[tuple[date, date], ...] = (),
+) -> str:
+    """用季内产品及雨前基线生成版本戳，避免补到季前影像后跳过评估。"""
     inputs = session.execute(
         text(
             """
             WITH scenes AS (
                 SELECT count(*) AS total, max(ingested_at) AS latest
                 FROM agric_satellite.parcel_scene_products
-                WHERE land_id = :land AND date BETWEEN :start AND :end
+                WHERE land_id = :land AND (
+                    (date BETWEEN :radar_start AND :end AND (date >= :start OR sensor = 'S1'))
+                    OR (sensor = 'S2' AND EXISTS (
+                        SELECT 1 FROM unnest(CAST(:prior_starts AS date[]), CAST(:prior_ends AS date[]))
+                            AS prior(start_date, end_date)
+                        WHERE parcel_scene_products.date BETWEEN prior.start_date AND prior.end_date
+                    ))
+                )
             ), weather AS (
                 SELECT count(*) AS total, max(updated_at) AS latest
                 FROM agric_satellite.weather_daily
-                WHERE land_id = :land AND date BETWEEN :start AND :end
+                WHERE land_id = :land AND date BETWEEN :weather_start AND :end
             )
             SELECT scenes.total, scenes.latest, weather.total, weather.latest
             FROM scenes CROSS JOIN weather
             """
         ),
-        {"land": land_id, "start": start, "end": end},
+        {
+            "land": land_id, "start": start, "end": end,
+            "radar_start": start - timedelta(days=PONDING_BASELINE_MAX_DAYS),
+            "weather_start": start - timedelta(days=14),
+            "prior_starts": [first for first, _ in previous_seasons],
+            "prior_ends": [last for _, last in previous_seasons],
+        },
     ).one()
-    return sha256("|".join(str(value) for value in inputs).encode()).hexdigest()
+    return sha256(repr((tuple(inputs), previous_seasons)).encode()).hexdigest()
 
 
 def season_stamp_published(session: Session, land_id: str, signature: str) -> bool:
@@ -322,6 +341,18 @@ def bind_targets_to_window(
     return bound
 
 
+def _comparison_seasons(windows: list[dict], target: ReplayTarget) -> tuple[tuple[date, date], ...]:
+    # 历史同作物像元可能改变本季的稳定低位结果，因此补录时也要让本季重新评估。
+    documented = [win for win in windows if win.get("attribution_source") in {"record", "plan"}]
+    crop = next((win.get("crop_label") for win in documented if win["season_id"] == target.season_id), None)
+    return tuple(sorted(
+        (date.fromisoformat(win["start_date"]), date.fromisoformat(win["end_date"]))
+        for win in documented
+        if win.get("end_date") and date.fromisoformat(win["end_date"]) < target.start
+        and same_crop_family(win.get("crop_label"), crop)
+    ))
+
+
 def seasons_need_replay(
     session: Session,
     land_id: str,
@@ -341,7 +372,10 @@ def seasons_need_replay(
         return False
     windows = infer_replay_windows(session, land, now, start, window_end)
     for target in bind_targets_to_window(windows, today, start, window_end):
-        stamp = product_stamp(session, land_id, target.start, target.as_of_date)
+        stamp = product_stamp(
+            session, land_id, target.start, target.as_of_date,
+            previous_seasons=_comparison_seasons(windows, target),
+        )
         signature = season_stamp_signature(
             target.season_id, target.start, target.as_of_date, stamp
         )
@@ -380,7 +414,10 @@ def replay_seasons_from_stored(
     published: list[dict[str, Any]] = []
     skipped: list[str] = []
     for target in adjusted:
-        stamp = product_stamp(session, land.land_id, target.start, target.as_of_date)
+        stamp = product_stamp(
+            session, land.land_id, target.start, target.as_of_date,
+            previous_seasons=_comparison_seasons(windows, target),
+        )
         signature = season_stamp_signature(
             target.season_id, target.start, target.as_of_date, stamp
         )
@@ -388,7 +425,8 @@ def replay_seasons_from_stored(
             skipped.append(target.season_id)
             continue
         bundle = load_stored_bundle(
-            session, land, now, window=(target.start, target.as_of_date)
+            session, land, now, window=(target.start, target.as_of_date),
+            season_id=None if target.kind == "gap" else target.season_id,
         )
         # 切片再推断常得到空窗，会把已结束季发布成 unknown；改用全量已推断季窗。
         bundle = bind_bundle_to_target(bundle, target, windows)

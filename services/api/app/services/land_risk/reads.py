@@ -61,18 +61,6 @@ def _attach_season(items: list[dict], seasons: list[dict]) -> list[dict]:
     return items
 
 
-def _event_observed_sort_key(item: dict):
-    raw = item.get("observed_at") or item.get("as_of") or item.get("first_observed_at")
-    if not raw:
-        return datetime.min.replace(tzinfo=timezone.utc)
-    try:
-        value = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
-    except ValueError:
-        return datetime.min.replace(tzinfo=timezone.utc)
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value
-
 def _season_doc(row: LandRiskSeasonSnapshot) -> dict:
     extras = {}
     note = None
@@ -497,8 +485,7 @@ async def risk_history(
     rows = (
         await db.execute(
             stmt.order_by(
-                LandRiskRevision.observed_at.desc().nulls_last(),
-                LandRiskRevision.as_of.desc(),
+                func.coalesce(LandRiskRevision.observed_at, LandRiskRevision.as_of).desc(),
                 LandRiskEvent.id,
             )
             .offset(offset)
@@ -510,7 +497,6 @@ async def risk_history(
         [_season_doc(row) for row in await _current_seasons(db, land_id)]
     )
     items = _attach_season(items, season_docs)
-    items.sort(key=_event_observed_sort_key, reverse=True)
 
     comparable = sum(
         1
