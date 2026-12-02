@@ -49,6 +49,8 @@ class FieldObservation:
     patch_geojson: dict[str, Any] | None = None
     patch_label: str | None = None
     common_coverage_fraction: float | None = None
+    # 仅内存中的入库计算保留像元掩膜，评估选定比较影像后再计算重合度。
+    stored_patch_mask: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

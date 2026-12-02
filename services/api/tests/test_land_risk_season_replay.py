@@ -6,7 +6,6 @@ import unittest
 from datetime import date, datetime, time, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
-from zoneinfo import ZoneInfo
 
 from app.services.land_risk.constants import CARD_WAITING_INPUT
 from app.services.land_risk.copy import card_status_label
@@ -341,7 +340,7 @@ def _run_replay(
     captured: list[dict] = []
     evaluate_calls: list[BundleInput] = []
 
-    def fake_load(_session, _land, as_of, *, window=None):
+    def fake_load(_session, _land, as_of, *, window=None, season_id=None):
         start, end = window
         return _slice_bundle(_land.land_id, start, end, as_of)
 

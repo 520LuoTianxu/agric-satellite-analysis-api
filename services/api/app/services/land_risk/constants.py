@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 ALGORITHM_VERSION_PHASE1 = "land-risk-phase1-v1"
-ALGORITHM_VERSION = "land-risk-phase2-v1"
+ALGORITHM_VERSION = "land-risk-phase2-v2"
 
 SOURCE_S2_CLEAR = "s2_clear"
 SOURCE_S2_DECLOUD = "s2_decloud"

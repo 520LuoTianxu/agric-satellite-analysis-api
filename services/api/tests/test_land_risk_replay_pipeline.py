@@ -23,7 +23,6 @@ from app.models.land_risk import (
 )
 from app.models.tables import LandParcel
 from app.routers.internal_land_risk import run_internal_land_risk_evaluate
-from app.services.land_risk.constants import ALGORITHM_VERSION, CAP_BUNDLE
 from app.services.land_risk.evaluate import BundleInput, SHANGHAI, evaluate_bundle
 from app.services.land_risk.persist import persist_bundle
 from app.services.land_risk.reads import risk_summary
@@ -175,7 +174,7 @@ class OfficialReplayPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.connection.close()
         self.engine.dispose()
 
-    def _load(self, _session, land, as_of, *, window=None):
+    def _load(self, _session, land, as_of, *, window=None, season_id=None):
         start, end = window
         return _bundle(land.land_id, start, end, as_of)
 

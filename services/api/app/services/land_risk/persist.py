@@ -197,7 +197,8 @@ def _retain_last_patch_replay(session: Session, result: dict[str, Any]) -> None:
             LandRiskRevision.as_of <= parse_time(result["as_of"]),
         )
     )
-    if current is None:
+    # 旧版可能使用了其他影像对的 IoU，不能把旧证据保留为新结论。
+    if current is None or current.algorithm_version != result["algorithm_version"]:
         return
     evidence = current.evidence or {}
     previous = evidence.get("patch_replay") or {}

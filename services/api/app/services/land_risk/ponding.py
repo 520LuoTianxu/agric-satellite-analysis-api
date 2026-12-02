@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
+from agric_satellite_analysis_common.land_risk_stored import PONDING_BASELINE_MAX_DAYS
+
 from app.services.land_risk.constants import (
     ALGORITHM_VERSION,
     CARD_INSUFFICIENT_DATA,
@@ -64,7 +66,7 @@ def assess_ponding(item: PondingInput | None, *, as_of: date | None = None) -> d
     )
     radar_pre = (
         item.s1_pre_date
-        if item.s1_pre_date and item.s1_pre_date < item.rain_start
+        if item.s1_pre_date and 0 < (item.rain_start - item.s1_pre_date).days <= PONDING_BASELINE_MAX_DAYS
         else None
     )
     s1_drop = None

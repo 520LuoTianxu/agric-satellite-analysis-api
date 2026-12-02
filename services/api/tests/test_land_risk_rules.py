@@ -225,6 +225,7 @@ class PatchPublicationTests(unittest.TestCase):
         session = Mock()
         session.scalar.return_value = SimpleNamespace(
             evidence=old["evidence"],
+            algorithm_version=old["algorithm_version"],
             as_of=datetime.fromisoformat(old["as_of"]),
             observed_at=datetime.fromisoformat(old["observed_at"]),
             judgment_status=old["judgment_status"],
