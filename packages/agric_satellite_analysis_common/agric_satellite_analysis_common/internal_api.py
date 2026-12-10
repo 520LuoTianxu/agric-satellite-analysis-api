@@ -79,6 +79,7 @@ __all__ = [
     "http_client_limits",
     "http_max_inflight",
     "is_transient_http_error",
+    "is_retryable_http_status_response",
     "request_with_retry",
 ]
 
@@ -220,6 +221,34 @@ def _headers() -> dict[str, str]:
 
 
 _TRANSIENT_STATUS = frozenset({502, 503, 504})
+# 业务锁忙 503：不是网关抖动，立即返回给调用方，由上层按 Retry-After/Celery 节奏处理。
+_NON_RETRYABLE_DETAIL_CODES = frozenset({"daily_satellite_locked"})
+
+
+def _response_detail_code(response: httpx.Response) -> str | None:
+    try:
+        body = response.json()
+    except Exception:
+        return None
+    if not isinstance(body, dict):
+        return None
+    detail = body.get("detail")
+    if isinstance(detail, dict):
+        code = detail.get("code")
+        return str(code) if code is not None else None
+    return None
+
+
+def is_retryable_http_status_response(response: httpx.Response) -> bool:
+    """502–504 默认可重试；带业务锁 code 的 503 不可立即重试。"""
+    status = getattr(response, "status_code", None)
+    if status not in _TRANSIENT_STATUS:
+        return False
+    if status == 503:
+        code = _response_detail_code(response)
+        if code in _NON_RETRYABLE_DETAIL_CODES:
+            return False
+    return True
 
 
 def http_retries() -> int:
@@ -370,10 +399,7 @@ def request_with_retry(
         try:
             with _gateway_inflight_slot():
                 response = op(url, **kwargs)
-            if (
-                getattr(response, "status_code", None) in _TRANSIENT_STATUS
-                and i + 1 < attempts
-            ):
+            if is_retryable_http_status_response(response) and i + 1 < attempts:
                 logger.warning(
                     "internal_api_http_retry status=%s attempt=%s/%s method=%s url=%s",
                     response.status_code,

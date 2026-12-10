@@ -845,14 +845,16 @@ async def overview_daily(
             )
             if key in summary
         }
-    from agric_satellite_analysis_common.settings import settings as common_settings
+    from agric_satellite_analysis_common.settings import (
+        daily_satellite_schedule_enabled as code_switch,
+    )
 
     return {
         "stats": stats.model_dump(mode="json") if stats else None,
         "run": summary,
         "today": business_today().isoformat(),
         "schedule": {
-            "enabled": common_settings.schedule_daily_satellite_enabled,
+            "enabled": code_switch(),
             "time": "01:00",
             "timezone": "Asia/Shanghai",
         },

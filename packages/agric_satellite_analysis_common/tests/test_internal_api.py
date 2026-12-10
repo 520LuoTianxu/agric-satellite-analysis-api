@@ -569,6 +569,7 @@ class RequestWithRetryTests(unittest.TestCase):
 
         client = MagicMock()
         bad = MagicMock(status_code=503)
+        bad.json.return_value = {"detail": "gateway"}
         ok = MagicMock(status_code=200)
         client.post.side_effect = [bad, ok]
         sleeps: list[float] = []
@@ -582,6 +583,32 @@ class RequestWithRetryTests(unittest.TestCase):
         )
         self.assertEqual(out.status_code, 200)
         self.assertEqual(sleeps, [0.25])
+
+    def test_daily_satellite_locked_503_is_not_retried(self) -> None:
+        from unittest.mock import MagicMock
+
+        client = MagicMock()
+        locked = MagicMock(status_code=503)
+        locked.json.return_value = {
+            "detail": {
+                "code": "daily_satellite_locked",
+                "message": "这一统计日已有一轮每日遥感调度在执行，请稍后重试",
+                "as_of_date": "2026-09-16",
+            }
+        }
+        client.post.return_value = locked
+        sleeps: list[float] = []
+        out = ia.request_with_retry(
+            client,
+            "POST",
+            "/v1/internal/schedule/daily-satellite",
+            retries=3,
+            backoff=0.25,
+            sleep=sleeps.append,
+        )
+        self.assertIs(out, locked)
+        self.assertEqual(client.post.call_count, 1)
+        self.assertEqual(sleeps, [])
 
     def test_non_transient_does_not_retry(self) -> None:
         from unittest.mock import MagicMock

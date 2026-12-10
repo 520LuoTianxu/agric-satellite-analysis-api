@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import json
 import sys
 import threading
@@ -355,6 +356,36 @@ class DailySatelliteScheduleTests(unittest.TestCase):
         )
         self.enabled.start()
         self.addCleanup(self.enabled.stop)
+        # 开启路径测试：显式打开代码级开关。
+        self.schedule_on = patch(
+            "agric_satellite_analysis_common.settings.DAILY_SATELLITE_SCHEDULE_CODE_ENABLED",
+            True,
+        )
+        self.schedule_on.start()
+        self.addCleanup(self.schedule_on.stop)
+
+    def test_env_true_but_code_switch_off_ends_without_http_or_retry(self):
+        self.schedule_on.stop()
+        with (
+            patch.dict(os.environ, {"SCHEDULE_DAILY_SATELLITE_ENABLED": "true"}),
+            patch(
+                "agric_satellite_analysis_common.settings.DAILY_SATELLITE_SCHEDULE_CODE_ENABLED",
+                False,
+            ),
+            patch(
+                "agric_satellite_analysis_common.internal_api.daily_satellite_prepare"
+            ) as prepare,
+            patch(
+                "agric_satellite_analysis_common.internal_api.daily_satellite_finalize"
+            ) as finalize,
+            patch.object(self.task, "retry") as retry,
+        ):
+            out = self.task.run(as_of="2026-09-16")
+        self.assertTrue(out["disabled"])
+        self.assertEqual(out["status"], "completed")
+        prepare.assert_not_called()
+        finalize.assert_not_called()
+        retry.assert_not_called()
 
     def test_download_discovery_then_ingestion_check(self):
         with (
