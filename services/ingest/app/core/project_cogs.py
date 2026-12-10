@@ -276,11 +276,35 @@ def parcel_mask(block: Block, buffer_m: float | None = None) -> np.ndarray:
     )
 
 
-def band_radiometry(item_properties: Mapping[str, Any], asset: Mapping[str, Any]) -> tuple[float, float]:
-    """返回 (scale, offset)；Earth Search 已扣 BOA 偏移的条目 offset 记为 0（同 ADR-20261009）。"""
+def band_radiometry(
+    item_properties: Mapping[str, Any],
+    asset: Mapping[str, Any],
+    *,
+    item: Mapping[str, Any] | None = None,
+    sample_geojson: Mapping[str, Any] | None = None,
+) -> tuple[float, float]:
+    """返回 (scale, offset)。
+
+    Earth Search ``sentinel-2-l2a`` 已扣 BOA 的 COG 把 offset 记为 0。
+    Planetary Computer / Earth Search c1 在处理基线 ≥ 04.00 时保留 -0.1。
+    标记为 false 且无法用参考像元确认时抛错，由调用方跳过该景。
+    """
+    from app.core.s2_boa_offset import baseline_major, earthsearch_offset_already_removed
+
     rb = (asset.get("raster:bands") or [{}])[0] or {}
     scale = float(rb.get("scale", 1e-4) or 1e-4)
-    offset = 0.0 if item_properties.get("earthsearch:boa_offset_applied") else float(rb.get("offset", 0.0) or 0.0)
+    if rb.get("offset") is not None:
+        declared = float(rb.get("offset") or 0.0)
+    else:
+        # Planetary Computer 的波段资产常常不带 raster:bands。
+        # PB≥04.00 的原始 DN 含 +1000，缺省不能当成 offset=0。
+        major = baseline_major(item_properties)
+        declared = -0.1 if major is not None and major >= 4 else 0.0
+    target = item if item is not None else {"properties": item_properties}
+    removed = earthsearch_offset_already_removed(target, sample_geojson)
+    if removed is None:
+        raise ValueError("boa_offset_unverified")
+    offset = 0.0 if removed else declared
     return scale, offset
 
 

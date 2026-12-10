@@ -321,7 +321,9 @@ def _boa_offset_already_applied(item: Any) -> bool:
 
 
 def _resolve_band_radiometry(
-    item: Any, index_defs: list[IndexDef]
+    item: Any,
+    index_defs: list[IndexDef],
+    sample_geojson: dict | None = None,
 ) -> tuple[
     dict[str, dict[str, float]] | None,
     str | None,
@@ -332,10 +334,16 @@ def _resolve_band_radiometry(
     fallback = _s2_baseline_radiometry(item)
     radiometry: dict[str, dict[str, float]] = {}
     sources: dict[str, str] = {}
-    # Earth Search v1 ``sentinel-2-l2a`` 的 COG 已扣除 PB≥04.00 的 BOA 偏移
-    # （earthsearch:boa_offset_applied=true），但 raster:bands 仍声明 offset=-0.1；
-    # 再扣一次会让暗目标反射率变负、NDVI 饱和为 1.0，故这类条目偏移必须置 0。
-    offset_applied = _boa_offset_already_applied(item)
+    # Earth Search ``sentinel-2-l2a`` 的 COG 经常已经扣除 PB≥04.00 的 +1000，
+    # 即使 ``earthsearch:boa_offset_applied`` 为 false，raster:bands 仍可能写 offset=-0.1。
+    # Planetary Computer 与 Earth Search c1 的 DN 仍含 +1000，不能因为标记缺失就置 0。
+    # 标记为 false 的 Earth Search 景用同景 PC/c1 像元差判断；无法确认则跳过，避免写错。
+    from app.core.s2_boa_offset import earthsearch_offset_already_removed
+
+    removed = earthsearch_offset_already_removed(item, sample_geojson)
+    if removed is None:
+        return None, None, sources, "boa_offset_unverified"
+    offset_applied = removed
 
     for index_def in index_defs:
         for band_key in index_def.bands:
@@ -542,7 +550,9 @@ def search_scenes_for_defs(
                 band_radiometry_source,
                 band_radiometry_sources,
                 radiometry_error,
-            ) = _resolve_band_radiometry(item, index_defs)
+            ) = _resolve_band_radiometry(
+                item, index_defs, sample_geojson=land_geom_geojson
+            )
             if band_radiometry is None:
                 # 指数常数按物理反射率定义，缺少定标元数据时不能静默用DN计算。
                 logger.warning(
