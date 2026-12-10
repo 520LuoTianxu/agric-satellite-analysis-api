@@ -119,9 +119,9 @@ BEAT_SCHEDULE: dict[str, dict[str, Any]] = {
     },
 }
 
+# 每日卫星调度不在此表：它只由代码级常量 DAILY_SATELLITE_SCHEDULE_CODE_ENABLED 决定。
 BEAT_SWITCHES = {
     "fetch-weather-daily": "schedule_daily_weather_enabled",
-    "refresh-satellite-overview-daily": "schedule_daily_satellite_enabled",
     "refresh-overview-stats-daily": "schedule_overview_refresh_enabled",
     "satellite-history-weekly": "schedule_satellite_history_enabled",
     "retry-decloud-schedule-outbox": "schedule_decloud_outbox_enabled",
@@ -136,10 +136,10 @@ def enabled_beat_schedule(
     return {
         name: dict(entry)
         for name, entry in BEAT_SCHEDULE.items()
-        if getattr(cfg, BEAT_SWITCHES[name])
-        and (
-            name != "refresh-satellite-overview-daily"
-            or DAILY_SATELLITE_SCHEDULE_CODE_ENABLED
+        if (
+            DAILY_SATELLITE_SCHEDULE_CODE_ENABLED
+            if name == "refresh-satellite-overview-daily"
+            else getattr(cfg, BEAT_SWITCHES[name])
         )
     }
 

@@ -20,7 +20,7 @@ class CommonSettings(BaseSettings):
     redis_url: str = "redis://redis:6379/0"
 
     # 所有周期任务默认关闭，只有显式开启对应env开关时Beat才注册该任务。
-    schedule_daily_satellite_enabled: bool = False
+    # 每日卫星调度不在此列：它由下方代码级常量 DAILY_SATELLITE_SCHEDULE_CODE_ENABLED 决定，不读配置。
     schedule_daily_weather_enabled: bool = False
     schedule_overview_refresh_enabled: bool = False
     # 五年历史遥感回填默认关闭，开启后按周触发一次动态 10km 分组补齐。
@@ -149,9 +149,10 @@ def sync_database_url() -> str:
     return resolve_sync_database_url(settings.database_url_sync, settings.database_url)
 
 
-# 每日卫星调度的代码级关闭开关（不是 pydantic 字段，因此不会被任何环境变量或 .env 覆盖）。
-# 下载机/API 机的 .env 里 SCHEDULE_DAILY_SATELLITE_ENABLED=true，所以不能靠该环境变量关闭。
-# 以后重新打开：把此常量改为 True 并发布代码；此时仍需环境变量为 true，Beat 才会注册。
+# 每日卫星调度的代码级开关，默认关闭。这是普通模块常量，不是配置项，
+# 环境变量或 .env 里的 SCHEDULE_DAILY_SATELLITE_ENABLED 不会影响它。
+# Beat 注册、下载机 refresh_daily_satellite、API prepare_daily/finalize_daily 都只看它。
+# 以后重新打开：把此常量改为 True 并发布代码。
 DAILY_SATELLITE_SCHEDULE_CODE_ENABLED = False
 
 
