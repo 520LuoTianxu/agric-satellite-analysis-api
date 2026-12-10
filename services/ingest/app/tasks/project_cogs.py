@@ -200,8 +200,22 @@ def read_item_stack(item: Mapping[str, Any], block: Block) -> np.ndarray:
     props = item.get("properties") or {}
     assets = item.get("assets") or {}
     stack = np.zeros((len(BAND_NAMES),) + shape, dtype=np.uint16)
+    sample = None
+    try:
+        west, south, east, north = block.bounds_4326()
+        sample = {
+            "type": "Point",
+            "coordinates": [(west + east) / 2.0, (south + north) / 2.0],
+        }
+    except Exception:
+        sample = None
     for i, (band, asset) in enumerate(S2_L2A_BANDS):
-        scale, offset = band_radiometry(props, assets.get(asset) or {})
+        scale, offset = band_radiometry(
+            props,
+            assets.get(asset) or {},
+            item=item,
+            sample_geojson=sample,
+        )
         stack[i] = to_uint16_reflectance(arrays.pop(band), scale, offset)
     stack[-1] = to_uint16_scl(arrays.pop("SCL"))
     # SCL=0（NO_DATA）处光谱也视为无数据

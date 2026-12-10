@@ -909,7 +909,9 @@ def _search_s2_l2a_windows(
             band_radiometry_source,
             band_radiometry_sources,
             radiometry_error,
-        ) = _resolve_band_radiometry(item, agri_optical_index_defs())
+        ) = _resolve_band_radiometry(
+            item, agri_optical_index_defs(), sample_geojson=land_geom_geojson
+        )
         if band_radiometry is None:
             # 模型缓冲景也要保留可核验的反射率定标，避免质量回退混用DN口径。
             logger.warning(
