@@ -83,10 +83,28 @@ def refresh_daily_satellite(
         from datetime import datetime, timedelta, timezone
 
         as_of = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+    # 与 Beat/API 共用开关：已排队的重试在关闭后直接终态，不再打 prepare/finalize。
+    from agric_satellite_analysis_common.settings import settings as common_settings
+
+    if not common_settings.schedule_daily_satellite_enabled:
+        logger.info("overview_daily_disabled", as_of=as_of, run_id=run_id)
+        return {
+            "status": "completed",
+            "disabled": True,
+            "as_of": as_of,
+            "run_id": run_id,
+            "phase": "disabled",
+            "message": "每日卫星调度已关闭（SCHEDULE_DAILY_SATELLITE_ENABLED=false）",
+        }
     try:
         if run_id is None:
             prepared = daily_satellite_prepare(as_of=as_of)
+            # API 关闭时返回 completed+disabled；不要再 finalize（无库记录会 404→Celery 重试）。
+            if prepared.get("disabled"):
+                return prepared
             run_id = prepared["run_id"]
+            if prepared.get("status") in ("completed", "partial"):
+                return prepared
         out = daily_satellite_finalize(run_id)
     except Exception as exc:
         logger.exception("overview_daily_http_failed", run_id=run_id, as_of=as_of)

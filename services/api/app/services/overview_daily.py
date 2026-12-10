@@ -17,13 +17,14 @@ from sqlalchemy.orm import load_only
 from agric_satellite_analysis_common.scheduled_land_filter import (
     MAX_SCHEDULE_LAND_AREA_MU,
 )
+from agric_satellite_analysis_common.settings import settings as common_settings
 from agric_satellite_analysis_common.task_priority import BACKGROUND_TASK_PRIORITY
 from app.core.config import settings
 from app.models.tables import Job, LandParcel, SatelliteJobProductReceipt
 from app.mq_publish import publish_api_task
 from app.schemas.agri import OverviewStatsOut
 from app.services.satellite_batch import find_invalid_satellite_lands, satellite_land_geometry  # noqa: F401
-from app.services.satellite_batch import create_satellite_batch_jobs
+from app.services.satellite_batch import create_satellite_batch_jobs, land_planning_snapshot
 
 WINDOW_DAYS = 60
 LOOKBACK_DAYS = 7
@@ -35,6 +36,8 @@ OVERVIEW_UPSERT_BATCH_SIZE = 200
 LEGACY_DISPATCH_LOOKUP_BATCH_SIZE = 500
 # 拿不到统计日锁时 503 响应的 Retry-After 秒数。
 DAILY_LOCK_RETRY_AFTER_SECONDS = 30
+# 占位规划批次若长时间未写入子任务，允许下一请求接管，避免永久卡在 planning。
+DAILY_PLANNING_STALE_AFTER = timedelta(minutes=30)
 # 子任务进入失败/取消也是终态；兼容旧worker使用的 succeeded，汇总只等待未终态任务。
 TERMINAL_SATELLITE_JOB_STATUSES = frozenset(
     {"completed", "succeeded", "failed", "cancelled"}
@@ -297,110 +300,146 @@ async def _redispatch_failed_work_item_jobs(
     return redispatched, retry_pending
 
 
-async def prepare_daily(db: AsyncSession, day: date) -> dict[str, Any]:
-    """按本日地块集合动态规划10×10公里窗口，并以统计日防止重复批次。"""
-    # 非阻塞尝试：拿不到统计日锁说明另一轮正在规划/建批次，立即返回503，
-    # 不再占着连接池里的连接等待 lock_timeout。
-    acquired = (
-        await db.execute(
-            text("SELECT pg_try_advisory_xact_lock(736401, :day)"),
-            {"day": day.toordinal()},
-        )
-    ).scalar()
-    if not acquired:
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "code": "daily_satellite_locked",
-                "message": "这一统计日已有一轮每日遥感调度在执行，请稍后重试",
-                "as_of_date": day.isoformat(),
-            },
-            headers={"Retry-After": str(DAILY_LOCK_RETRY_AFTER_SECONDS)},
-        )
-    run = await db.get(Job, run_id_for(day))
-    if run is None:
-        lands = (
-            (
-                await db.execute(
-                    select(LandParcel)
-                    # 全国规划只读取地块ID和几何；来源属性等大JSON不参与分组，避免整行传入内存。
-                    .options(
-                        load_only(
-                            LandParcel.land_id,
-                            LandParcel.boundary_geojson,
-                            LandParcel.boundary_srid,
-                        )
+def daily_satellite_schedule_enabled() -> bool:
+    """与 Beat 共用 SCHEDULE_DAILY_SATELLITE_ENABLED；默认关闭。"""
+    return bool(common_settings.schedule_daily_satellite_enabled)
+
+
+def disabled_daily_summary(day: date) -> dict[str, Any]:
+    """关闭时返回终态，让下载机停止 5 分钟重试，且不触发咨询锁/全国规划。"""
+    return {
+        "run_id": str(run_id_for(day)),
+        "as_of_date": day.isoformat(),
+        "status": "completed",
+        "disabled": True,
+        "phase": "disabled",
+        "lands_checked": 0,
+        "group_count": 0,
+        "job_count": 0,
+        "invalid_land_ids": [],
+        "dispatched_job_ids": [],
+        "error": None,
+        "message": "每日卫星调度已关闭（SCHEDULE_DAILY_SATELLITE_ENABLED=false）",
+    }
+
+
+def _planning_stale(run: Job) -> bool:
+    started = run.started_at
+    if started is None:
+        return True
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) - started > DAILY_PLANNING_STALE_AFTER
+
+
+def _day_lock_busy(day: date) -> HTTPException:
+    return HTTPException(
+        status_code=503,
+        detail={
+            "code": "daily_satellite_locked",
+            "message": "这一统计日已有一轮每日遥感调度在执行，请稍后重试",
+            "as_of_date": day.isoformat(),
+        },
+        headers={"Retry-After": str(DAILY_LOCK_RETRY_AFTER_SECONDS)},
+    )
+
+
+async def _load_schedule_land_snapshots(db: AsyncSession) -> list[Any]:
+    """短事务读取规划所需地块快照；调用方应在 CPU 规划前 commit 归还连接。"""
+    lands = (
+        (
+            await db.execute(
+                select(LandParcel)
+                # 全国规划只读取地块ID和几何；来源属性等大JSON不参与分组，避免整行传入内存。
+                .options(
+                    load_only(
+                        LandParcel.land_id,
+                        LandParcel.boundary_geojson,
+                        LandParcel.boundary_srid,
                     )
-                    .where(LandParcel.deleted_at.is_(None))
-                    .where(
-                        or_(
-                            LandParcel.land_area_mu.is_(None),
-                            LandParcel.land_area_mu <= MAX_SCHEDULE_LAND_AREA_MU,
-                        ),
-                    )
-                    .order_by(LandParcel.land_id)
                 )
+                .where(LandParcel.deleted_at.is_(None))
+                .where(
+                    or_(
+                        LandParcel.land_area_mu.is_(None),
+                        LandParcel.land_area_mu <= MAX_SCHEDULE_LAND_AREA_MU,
+                    ),
+                )
+                .order_by(LandParcel.land_id)
             )
-            .scalars()
-            .all()
         )
-        invalid_ids = await find_invalid_satellite_lands(lands)
-        valid, invalid = [], []
-        for land in lands:
-            if str(land.land_id) in invalid_ids:
-                invalid.append(land.land_id)
-            else:
-                valid.append(land)
-        groups, jobs, _ = await create_satellite_batch_jobs(
-            db,
-            valid,
-            date_from=download_start(None, day),
-            date_to=day,
-            sensors=("S1", "S2"),
-            force=False,
-            parent_job_id=run_id_for(day),
-            chunk_days=settings.index_backfill_chunk_days,
-            extra_params={"overview_run_id": str(run_id_for(day))},
-        )
-        run = Job(
-            id=run_id_for(day),
-            type=RUN_TYPE,
-            status="running",
-            started_at=datetime.now(timezone.utc),
-            params_json={
-                "as_of_date": day.isoformat(),
-                "job_ids": [str(j.id) for j in jobs],
-            },
-            progress_json={
-                "phase": "dispatching",
-                "lands_checked": len(lands),
-                "group_count": len(groups),
-                "job_count": len(jobs),
-                "invalid_land_ids": invalid,
-                # 同事务Outbox记录与父Job一并提交；不冒充已得到MQ确认。
-                "dispatch_intent_staged": True,
-                "dispatched_job_ids": [],
-            },
-        )
-        db.add(run)
-        await db.commit()
-    else:
-        # 当日批次已存在：批次由统计日确定的 run_id 唯一标识，建批次的互斥已无必要。
-        # 先提交释放统计日事务锁，后续复用/旧批次补派不再让其他请求等这把锁。
-        await db.commit()
+        .scalars()
+        .all()
+    )
+    return [land_planning_snapshot(land) for land in lands]
+
+
+async def _plan_new_daily_jobs(
+    db: AsyncSession, day: date, run: Job
+) -> Job:
+    """在已占位的父批次上完成全国规划：读库→归还连接→CPU 规划→短事务写入。"""
+    snapshots = await _load_schedule_land_snapshots(db)
+    # 提交结束当前事务，把连接还回池子；后续 Shapely/分组是纯 CPU，不应占着连接。
+    await db.commit()
+
+    invalid_ids = await find_invalid_satellite_lands(snapshots)
+    valid, invalid = [], []
+    for land in snapshots:
+        if str(land.land_id) in invalid_ids:
+            invalid.append(land.land_id)
+        else:
+            valid.append(land)
+
+    groups, jobs, _ = await create_satellite_batch_jobs(
+        db,
+        valid,
+        date_from=download_start(None, day),
+        date_to=day,
+        sensors=("S1", "S2"),
+        force=False,
+        parent_job_id=run_id_for(day),
+        chunk_days=settings.index_backfill_chunk_days,
+        extra_params={"overview_run_id": str(run_id_for(day))},
+    )
+    attached = await db.get(Job, run.id)
+    if attached is not None:
+        run = attached
+    run.status = "running"
+    run.params_json = {
+        "as_of_date": day.isoformat(),
+        "job_ids": [str(j.id) for j in jobs],
+    }
+    run.progress_json = {
+        "phase": "dispatching",
+        "lands_checked": len(snapshots),
+        "group_count": len(groups),
+        "job_count": len(jobs),
+        "invalid_land_ids": invalid,
+        # 同事务Outbox记录与父Job一并提交；不冒充已得到MQ确认。
+        "dispatch_intent_staged": True,
+        "dispatched_job_ids": [],
+    }
+    await db.commit()
+    return run
+
+
+async def _finish_daily_prepare(db: AsyncSession, run: Job) -> dict[str, Any]:
+    """已有/新建批次的补派与阶段推进；调用前统计日事务锁应已释放。"""
     if run.status in ("completed", "partial"):
         return run_summary(run)
     # 兼容旧的每日批次：只补派升级前未确认入队的任务，新批次由事务Outbox恢复。
     progress = dict(run.progress_json or {})
     dispatched = set(progress.get("dispatched_job_ids", []))
+    params = dict(run.params_json or {})
+    job_ids = list(params.get("job_ids") or [])
     durably_queued = (
-        set(run.params_json["job_ids"])
+        set(job_ids)
         if progress.get("dispatch_intent_staged")
         else set(progress.get("outbox_job_ids", []))
     )
     legacy_dispatch_ids: list[str] = []
     seen_dispatch_ids = dispatched | durably_queued
-    for job_id in run.params_json["job_ids"]:
+    for job_id in job_ids:
         if job_id in seen_dispatch_ids:
             continue
         seen_dispatch_ids.add(job_id)
@@ -444,8 +483,76 @@ async def prepare_daily(db: AsyncSession, day: date) -> dict[str, Any]:
     return run_summary(run)
 
 
+async def prepare_daily(db: AsyncSession, day: date) -> dict[str, Any]:
+    """按本日地块集合动态规划10×10公里窗口，并以统计日防止重复批次。"""
+    # 关闭开关时立即终态返回：不拿咨询锁、不读全国地块、不建批次。
+    if not daily_satellite_schedule_enabled():
+        return disabled_daily_summary(day)
+
+    # 非阻塞尝试：拿不到统计日锁说明另一轮正在规划/建批次，立即返回503，
+    # 不再占着连接池里的连接等待 lock_timeout。
+    acquired = (
+        await db.execute(
+            text("SELECT pg_try_advisory_xact_lock(736401, :day)"),
+            {"day": day.toordinal()},
+        )
+    ).scalar()
+    if not acquired:
+        raise _day_lock_busy(day)
+
+    run = await db.get(Job, run_id_for(day))
+    if run is None:
+        # 先占位并提交，释放事务级咨询锁与连接；全国 CPU 规划在无连接阶段完成。
+        run = Job(
+            id=run_id_for(day),
+            type=RUN_TYPE,
+            status="running",
+            started_at=datetime.now(timezone.utc),
+            params_json={"as_of_date": day.isoformat(), "job_ids": []},
+            progress_json={
+                "phase": "planning",
+                "lands_checked": 0,
+                "group_count": 0,
+                "job_count": 0,
+                "invalid_land_ids": [],
+                "dispatch_intent_staged": False,
+                "dispatched_job_ids": [],
+            },
+        )
+        db.add(run)
+        await db.commit()
+        run = await _plan_new_daily_jobs(db, day, run)
+        return await _finish_daily_prepare(db, run)
+
+    progress = dict(run.progress_json or {})
+    if progress.get("phase") == "planning":
+        if not _planning_stale(run):
+            # 另一轮已占位正在规划：释放本事务锁后返回锁忙，避免重复建批次。
+            await db.commit()
+            raise _day_lock_busy(day)
+        # 占位过期：释放统计日锁后由本请求接管规划。
+        await db.commit()
+        run = await _plan_new_daily_jobs(db, day, run)
+        return await _finish_daily_prepare(db, run)
+
+    # 当日批次已存在：批次由统计日确定的 run_id 唯一标识，建批次的互斥已无必要。
+    # 先提交释放统计日事务锁，后续复用/旧批次补派不再让其他请求等这把锁。
+    await db.commit()
+    return await _finish_daily_prepare(db, run)
+
+
 async def finalize_daily(db: AsyncSession, run_id: uuid.UUID) -> dict[str, Any]:
     """所有子任务进入终态后核对结果入库，并原子保存允许部分失败的区划快照。"""
+    if not daily_satellite_schedule_enabled():
+        # 关闭后即使仍有旧 Celery 重试打到 finalize，也直接终态，避免 404→再重试。
+        return {
+            "run_id": str(run_id),
+            "status": "completed",
+            "disabled": True,
+            "phase": "disabled",
+            "error": None,
+            "message": "每日卫星调度已关闭（SCHEDULE_DAILY_SATELLITE_ENABLED=false）",
+        }
     run = (
         await db.execute(
             select(Job).where(Job.id == run_id, Job.type == RUN_TYPE).with_for_update()

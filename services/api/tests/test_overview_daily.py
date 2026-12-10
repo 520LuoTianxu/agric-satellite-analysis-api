@@ -189,6 +189,33 @@ class AggregateTests(unittest.TestCase):
 
 
 class PrepareTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        # 规划路径测试显式打开开关；默认 SCHEDULE_DAILY_SATELLITE_ENABLED=false。
+        self._enabled = patch.object(daily, "daily_satellite_schedule_enabled", return_value=True)
+        self._enabled.start()
+        self.addCleanup(self._enabled.stop)
+
+    async def test_disabled_returns_completed_without_lock_or_planning(self):
+        self._enabled.stop()
+        db = MagicMock()
+        db.execute = AsyncMock()
+        db.get = AsyncMock()
+        with (
+            patch.object(daily, "daily_satellite_schedule_enabled", return_value=False),
+            patch.object(daily, "create_satellite_batch_jobs", new=AsyncMock()) as create,
+            patch.object(daily, "publish_api_task") as publish,
+        ):
+            out = await daily.prepare_daily(db, DAY)
+        self.assertTrue(out["disabled"])
+        self.assertEqual(out["status"], "completed")
+        self.assertEqual(out["phase"], "disabled")
+        self.assertEqual(out["as_of_date"], DAY.isoformat())
+        db.execute.assert_not_awaited()
+        db.get.assert_not_awaited()
+        db.add.assert_not_called()
+        create.assert_not_awaited()
+        publish.assert_not_called()
+
     async def test_all_active_lands_are_grouped_and_invalid_land_is_isolated(self):
         lands = [
             local_land("A"),
@@ -200,15 +227,38 @@ class PrepareTests(unittest.IsolatedAsyncioTestCase):
         db = MagicMock()
         objects = {}
         db.get = AsyncMock(side_effect=lambda model, key: objects.get(key))
-        db.add.side_effect = lambda obj: objects.setdefault(obj.id, obj)
-        db.add_all.side_effect = lambda batch: [
-            objects.setdefault(obj.id, obj) for obj in batch
-        ]
+        db.add.side_effect = lambda obj: objects.setdefault(getattr(obj, "id", id(obj)), obj)
+        def _add_all(batch):
+            for obj in batch:
+                key = getattr(obj, "id", None)
+                if key is None:
+                    objects.setdefault(id(obj), obj)
+                else:
+                    objects.setdefault(key, obj)
+        db.add_all.side_effect = _add_all
         db.commit = AsyncMock()
-        db.execute = AsyncMock(
-            side_effect=[result(), result(lands=lands), result(all=[]), result()]
-        )
-        with patch.object(daily, "publish_api_task", return_value="queued") as publish:
+        calls = {"n": 0}
+
+        def _execute(*args, **kwargs):
+            sql = str(args[0])
+            calls["n"] += 1
+            if "pg_try_advisory_xact_lock" in sql:
+                locked = MagicMock()
+                locked.scalar.return_value = True
+                return locked
+            # 首次建批次在占位后会读一次地块；后续 execute 来自复用路径的 Job 查询等。
+            if calls["n"] == 2:
+                return result(lands=lands)
+            return result(lands=[])
+
+        db.execute = AsyncMock(side_effect=_execute)
+        with (
+            patch(
+                "app.services.work_items.should_enqueue_work_items", return_value=False
+            ),
+            patch("app.services.work_items.should_publish_mq", return_value=False),
+            patch.object(daily, "publish_api_task", return_value="queued") as publish,
+        ):
             out = await daily.prepare_daily(db, DAY)
             again = await daily.prepare_daily(db, DAY)
         self.assertEqual(
@@ -216,7 +266,8 @@ class PrepareTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(out["invalid_land_ids"], ["bad"])
         self.assertEqual(again["run_id"], out["run_id"])
-        self.assertEqual(publish.call_count, 2)
+        # durable_dispatch 标记后无 legacy publish；本测试关闭 WorkItem/MQ 写入。
+        self.assertEqual(publish.call_count, 0)
         jobs = [obj for obj in objects.values() if obj.type == "satellite_batch"]
         self.assertEqual(
             [job.params_json["land_ids"] for job in jobs],
@@ -241,7 +292,9 @@ class PrepareTests(unittest.IsolatedAsyncioTestCase):
         db = MagicMock()
         objects = {obj.id: obj for obj in (run, a, b)}
         db.get = AsyncMock(side_effect=lambda model, key: objects.get(key))
-        db.execute = AsyncMock()
+        lock = MagicMock()
+        lock.scalar.return_value = True
+        db.execute = AsyncMock(side_effect=[lock, result(lands=[a, b])])
         db.commit = AsyncMock()
         with patch.object(daily, "publish_api_task", return_value="queued") as publish:
             out = await daily.prepare_daily(db, DAY)
@@ -253,6 +306,13 @@ class PrepareTests(unittest.IsolatedAsyncioTestCase):
 
 class PrepareDayLockTests(unittest.IsolatedAsyncioTestCase):
     """统计日咨询锁改为非阻塞：拿不到锁立即503，已有批次尽早释放锁。"""
+
+    def setUp(self):
+        self._enabled = patch.object(
+            daily, "daily_satellite_schedule_enabled", return_value=True
+        )
+        self._enabled.start()
+        self.addCleanup(self._enabled.stop)
 
     @staticmethod
     def _lock_result(acquired):
@@ -354,10 +414,11 @@ class PrepareDayLockTests(unittest.IsolatedAsyncioTestCase):
         lands = [local_land("A"), local_land("B", 2000)]
         created = [satellite_job("pending")]
         objects = {}
+        events = []
         db = MagicMock()
         db.get = AsyncMock(side_effect=lambda model, key: objects.get(key))
         db.add.side_effect = lambda obj: objects.setdefault(obj.id, obj)
-        db.commit = AsyncMock()
+        db.commit = AsyncMock(side_effect=lambda: events.append("commit"))
         db.execute = AsyncMock(
             side_effect=[
                 self._lock_result(True),
@@ -365,12 +426,17 @@ class PrepareDayLockTests(unittest.IsolatedAsyncioTestCase):
                 self._lock_result(True),
             ]
         )
+
+        async def create_jobs(*args, **kwargs):
+            events.append("create")
+            return ([object()], created, {})
+
         with (
             patch.object(daily, "find_invalid_satellite_lands", new=AsyncMock(return_value=set())),
             patch.object(
                 daily,
                 "create_satellite_batch_jobs",
-                new=AsyncMock(return_value=([object()], created, {})),
+                new=AsyncMock(side_effect=create_jobs),
             ) as create,
             patch.object(daily, "publish_api_task") as publish,
         ):
@@ -381,9 +447,55 @@ class PrepareDayLockTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(again["run_id"], out["run_id"])
         self.assertEqual(len(objects), 1)
         publish.assert_not_called()
+        # 占位提交 + 读地块后提交，至少两次 commit 发生在 CPU/建任务之前。
+        create_at = events.index("create")
+        self.assertGreaterEqual(events[:create_at].count("commit"), 2)
+        self.assertEqual(objects[daily.run_id_for(DAY)].progress_json["phase"], "downloading")
+
+    async def test_active_planning_placeholder_returns_locked_without_replanning(self):
+        run = Job(
+            id=daily.run_id_for(DAY),
+            type=daily.RUN_TYPE,
+            status="running",
+            started_at=datetime.now(timezone.utc),
+            params_json={"as_of_date": DAY.isoformat(), "job_ids": []},
+            progress_json={"phase": "planning"},
+        )
+        db = MagicMock()
+        db.get = AsyncMock(return_value=run)
+        db.execute = AsyncMock(return_value=self._lock_result(True))
+        db.commit = AsyncMock()
+        with (
+            patch.object(daily, "create_satellite_batch_jobs", new=AsyncMock()) as create,
+            patch.object(daily, "publish_api_task") as publish,
+            self.assertRaises(HTTPException) as ctx,
+        ):
+            await daily.prepare_daily(db, DAY)
+        self.assertEqual(ctx.exception.status_code, 503)
+        self.assertEqual(ctx.exception.detail["code"], "daily_satellite_locked")
+        db.commit.assert_awaited()
+        create.assert_not_awaited()
+        publish.assert_not_called()
 
 
 class FinalizeTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self._enabled = patch.object(
+            daily, "daily_satellite_schedule_enabled", return_value=True
+        )
+        self._enabled.start()
+        self.addCleanup(self._enabled.stop)
+
+    async def test_disabled_finalize_returns_completed_without_db(self):
+        self._enabled.stop()
+        db = MagicMock()
+        db.execute = AsyncMock()
+        with patch.object(daily, "daily_satellite_schedule_enabled", return_value=False):
+            out = await daily.finalize_daily(db, daily.run_id_for(DAY))
+        self.assertTrue(out["disabled"])
+        self.assertEqual(out["status"], "completed")
+        db.execute.assert_not_awaited()
+
     async def finalize(self, job, *, missing=0, age=0):
         run = run_with([job], age=age)
         db = MagicMock()

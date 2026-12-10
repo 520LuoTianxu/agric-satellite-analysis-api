@@ -355,6 +355,34 @@ class DailySatelliteScheduleTests(unittest.TestCase):
         )
         self.enabled.start()
         self.addCleanup(self.enabled.stop)
+        self.schedule_on = patch(
+            "agric_satellite_analysis_common.settings.settings.schedule_daily_satellite_enabled",
+            True,
+        )
+        self.schedule_on.start()
+        self.addCleanup(self.schedule_on.stop)
+
+    def test_disabled_schedule_returns_completed_without_http_or_retry(self):
+        self.schedule_on.stop()
+        with (
+            patch(
+                "agric_satellite_analysis_common.settings.settings.schedule_daily_satellite_enabled",
+                False,
+            ),
+            patch(
+                "agric_satellite_analysis_common.internal_api.daily_satellite_prepare"
+            ) as prepare,
+            patch(
+                "agric_satellite_analysis_common.internal_api.daily_satellite_finalize"
+            ) as finalize,
+            patch.object(self.task, "retry") as retry,
+        ):
+            out = self.task.run(as_of="2026-09-16")
+        self.assertTrue(out["disabled"])
+        self.assertEqual(out["status"], "completed")
+        prepare.assert_not_called()
+        finalize.assert_not_called()
+        retry.assert_not_called()
 
     def test_download_discovery_then_ingestion_check(self):
         with (
