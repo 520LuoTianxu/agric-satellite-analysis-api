@@ -33,6 +33,8 @@ CHINA_TZ = timezone(timedelta(hours=8))
 OVERVIEW_UPSERT_BATCH_SIZE = 200
 # 旧每日批次的补派可能有数百个子Job；按500个ID预取，避免逐任务查询并控制SQL参数规模。
 LEGACY_DISPATCH_LOOKUP_BATCH_SIZE = 500
+# 拿不到统计日锁时 503 响应的 Retry-After 秒数。
+DAILY_LOCK_RETRY_AFTER_SECONDS = 30
 # 子任务进入失败/取消也是终态；兼容旧worker使用的 succeeded，汇总只等待未终态任务。
 TERMINAL_SATELLITE_JOB_STATUSES = frozenset(
     {"completed", "succeeded", "failed", "cancelled"}
@@ -297,9 +299,24 @@ async def _redispatch_failed_work_item_jobs(
 
 async def prepare_daily(db: AsyncSession, day: date) -> dict[str, Any]:
     """按本日地块集合动态规划10×10公里窗口，并以统计日防止重复批次。"""
-    await db.execute(
-        text("SELECT pg_advisory_xact_lock(736401, :day)"), {"day": day.toordinal()}
-    )
+    # 非阻塞尝试：拿不到统计日锁说明另一轮正在规划/建批次，立即返回503，
+    # 不再占着连接池里的连接等待 lock_timeout。
+    acquired = (
+        await db.execute(
+            text("SELECT pg_try_advisory_xact_lock(736401, :day)"),
+            {"day": day.toordinal()},
+        )
+    ).scalar()
+    if not acquired:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "daily_satellite_locked",
+                "message": "这一统计日已有一轮每日遥感调度在执行，请稍后重试",
+                "as_of_date": day.isoformat(),
+            },
+            headers={"Retry-After": str(DAILY_LOCK_RETRY_AFTER_SECONDS)},
+        )
     run = await db.get(Job, run_id_for(day))
     if run is None:
         lands = (
@@ -366,6 +383,10 @@ async def prepare_daily(db: AsyncSession, day: date) -> dict[str, Any]:
             },
         )
         db.add(run)
+        await db.commit()
+    else:
+        # 当日批次已存在：批次由统计日确定的 run_id 唯一标识，建批次的互斥已无必要。
+        # 先提交释放统计日事务锁，后续复用/旧批次补派不再让其他请求等这把锁。
         await db.commit()
     if run.status in ("completed", "partial"):
         return run_summary(run)
