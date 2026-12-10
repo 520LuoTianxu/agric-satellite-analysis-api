@@ -17,9 +17,11 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agric_satellite_analysis_common.lonlat_pixels import (
+    SQL_LONLAT_CLEAR_FLAGS,
     SQL_LONLAT_FORMAT_IN,
     SQL_LONLAT_NONEMPTY,
     SQL_LONLAT_PIXEL_COUNT,
+    clear_fraction_from_flags,
 )
 from agric_satellite_analysis_common.quality_metrics import (
     CLOUD_COMPLEMENT_HEURISTIC_V1,
@@ -143,6 +145,7 @@ def _stat_point(
     decloud_reasons: list[str] | None = None,
     product_source: str | None = None,
     scene_id: str | None = None,
+    clear_frac: float | None = None,
 ) -> ShareStatPoint:
     from datetime import date as date_cls
 
@@ -174,6 +177,7 @@ def _stat_point(
         decloud_reasons=decloud_reasons,
         product_source=product_source,
         scene_id=scene_id,
+        clear_frac=clear_frac,
     )
 
 
@@ -202,7 +206,8 @@ async def _load_agri_share_series(
                            COALESCE(NULLIF(BTRIM(decloud_quality), ''), NULLIF(BTRIM(pixel_data->>'decloud_quality'), '')) AS decloud_quality,
                            pixel_data->'decloud_reasons' AS decloud_reasons,
                            COALESCE(NULLIF(BTRIM(parcel_cloud_source), ''), NULLIF(BTRIM(pixel_data->>'parcel_cloud_source'), '')) AS parcel_cloud_source,
-                           {SQL_LONLAT_PIXEL_COUNT} AS lonlat_pixels
+                           {SQL_LONLAT_PIXEL_COUNT} AS lonlat_pixels,
+                           {SQL_LONLAT_CLEAR_FLAGS} AS lonlat_clear_flags
                     FROM agric_satellite.parcel_scene_products
                     WHERE land_id = :land_id
                     ORDER BY date DESC
@@ -292,6 +297,11 @@ async def _load_agri_share_series(
                 decloud_reasons=reasons if sensor == "S2" else None,
                 product_source=tip.get("product_source") if sensor == "S2" else None,
                 scene_id=str(mapping.get("scene_id") or "") or None,
+                clear_frac=(
+                    clear_fraction_from_flags(mapping.get("lonlat_clear_flags"))
+                    if sensor == "S2"
+                    else None
+                ),
             )
             stats_by_type.setdefault(idx, []).append(pt)
 

@@ -75,6 +75,16 @@ class SceneProductOut(BaseModel):
     cloud_cover: float | None = None
     cloud_cover_over_30: bool | None = None
     parcel_cloud_cover_pct: float | None = None
+    clear_frac: float | None = Field(
+        default=None,
+        description=(
+            "Parcel pixel clear fraction (0-1): clear==1 pixels / pixels with a valid "
+            "0/1 clear flag, from pixel_data columns.clear (lonlat_columns_v1) or "
+            "pixels[*].clear (lonlat_v1). Null when no valid clear flag is stored. "
+            "Used by the curve's valid-observation filter: >= 0.80 keeps the day visible "
+            "even when the displayed cloud cover falls back to scene cloud > 30%."
+        ),
+    )
     parcel_cloud_source: str | None = Field(
         default=None,
         description=(

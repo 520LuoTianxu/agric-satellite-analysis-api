@@ -23,7 +23,9 @@ from app.core.agri_classify import is_decloud_product, parse_s1_relative_orbit
 from agric_satellite_analysis_common.lonlat_pixels import (
     SQL_LONLAT_FORMAT_IN,
     SQL_LONLAT_NONEMPTY,
+    SQL_LONLAT_CLEAR_FLAGS,
     SQL_LONLAT_PIXEL_COUNT,
+    clear_fraction_from_flags,
     extract_pixels,
     extract_pixels_from_product,
     is_lonlat_format,
@@ -63,7 +65,7 @@ _SCENE_OSS_PAGE_LIMIT_BYTES = 16 * 1024 * 1024
 
 # 质量筛选字段优先读规范标量列，旧产品只写入 JSONB 时再回退，避免前端漏掉去云等级和云量来源。
 # Averages + meta; pixel_data excluded unless include_pixels=1
-_SCENE_COLS = """
+_SCENE_COLS = f"""
     land_id, tile_id, date, acquired_at, sensor, scene_id, land_name,
     cloud_cover, cloud_cover_over_30, parcel_cloud_cover_pct,
     json_oss_key, pixel_data_url, pixel_count,
@@ -87,7 +89,10 @@ _SCENE_COLS = """
     NULLIF(pixel_data->>'decloud_score', '')::float AS decloud_score,
     pixel_data->'decloud_reasons' AS decloud_reasons,
     COALESCE(NULLIF(BTRIM(parcel_cloud_source), ''), NULLIF(BTRIM(pixel_data->>'parcel_cloud_source'), '')) AS parcel_cloud_source,
-    NULLIF(pixel_data->>'relative_orbit', '')::int AS relative_orbit
+    NULLIF(pixel_data->>'relative_orbit', '')::int AS relative_orbit,
+    -- 只取逐像元晴空标记（columns.clear / pixels[*].clear），不取整份像元；
+    -- 响应里换成标量 clear_frac，数组本身不下发。
+    {SQL_LONLAT_CLEAR_FLAGS} AS lonlat_clear_flags
 """
 
 
@@ -148,6 +153,9 @@ def _row_to_dict(row: Any) -> dict[str, Any]:
                 pass
         else:
             d[k] = v
+    if "lonlat_clear_flags" in d:
+        # 列表响应只带标量晴空比例；逐像元标记数组不进入响应模型。
+        d["clear_frac"] = clear_fraction_from_flags(d.pop("lonlat_clear_flags"))
     _enrich_scene_product(d)
     return d
 

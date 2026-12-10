@@ -80,6 +80,55 @@ SQL_LONLAT_NONEMPTY = sql_lonlat_nonempty()
 SQL_LONLAT_PIXEL_COUNT = sql_lonlat_pixel_count()
 
 
+def sql_lonlat_clear_flags(col: str = "pixel_data") -> str:
+    """SQL expression: JSONB array of per-pixel ``clear`` flags from either encoding.
+
+    中文业务约束：列表接口只取晴空标记这一列（每个标记 1 个字符左右），不把整份像元
+    （各指数、经纬度）传到 API 进程；晴空比例由 :func:`clear_fraction_from_flags`
+    在 Python 侧按 ``lonlat_clear_fraction`` 同一口径计算。
+    - columnar ``lonlat_columns_v1``: ``columns.clear`` 原样返回；
+    - object-list ``lonlat_v1``: 取每个像元对象的 ``clear``（缺键的像元不出现，等价于未知）。
+    """
+    return f"""CASE
+  WHEN jsonb_typeof({col}->'columns'->'clear') = 'array'
+  THEN {col}->'columns'->'clear'
+  WHEN jsonb_typeof({col}->'columns') IS DISTINCT FROM 'object'
+       AND jsonb_typeof({col}->'pixels'->0) = 'object'
+  THEN jsonb_path_query_array({col}, '$.pixels[*].clear')
+END"""
+
+
+def clear_fraction_from_flags(flags: Any) -> float | None:
+    """clear==1 share among valid 0/1 clear flags (same rule as lonlat_clear_fraction)."""
+    from agric_satellite_analysis_common.agri_classify import _lonlat_clear_flag
+
+    if isinstance(flags, (str, bytes)):
+        import json
+
+        try:
+            flags = json.loads(flags)
+        except ValueError:
+            return None
+    if not isinstance(flags, list) or not flags:
+        return None
+    n = 0
+    clear = 0
+    for value in flags:
+        if value is None:
+            continue
+        flag = _lonlat_clear_flag(value)
+        if flag is None:
+            continue
+        n += 1
+        if flag == 1:
+            clear += 1
+    if n <= 0:
+        return None
+    return clear / n
+
+
+SQL_LONLAT_CLEAR_FLAGS = sql_lonlat_clear_flags()
+
 def is_lonlat_format(fmt: Any) -> bool:
     """True when *fmt* is a known lonlat pixel payload format string."""
     return isinstance(fmt, str) and fmt in LONLAT_FORMATS

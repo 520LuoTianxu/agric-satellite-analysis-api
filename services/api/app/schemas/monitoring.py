@@ -224,6 +224,7 @@ class ShareStatPoint(BaseModel):
     decloud_reasons: list[str] | None = None
     product_source: str | None = None
     scene_id: str | None = None
+    clear_frac: float | None = None
 
     model_config = {"from_attributes": True}
 
