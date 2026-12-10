@@ -251,6 +251,138 @@ class PrepareTests(unittest.IsolatedAsyncioTestCase):
         db.add.assert_not_called()
 
 
+class PrepareDayLockTests(unittest.IsolatedAsyncioTestCase):
+    """统计日咨询锁改为非阻塞：拿不到锁立即503，已有批次尽早释放锁。"""
+
+    @staticmethod
+    def _lock_result(acquired):
+        value = MagicMock()
+        value.scalar.return_value = acquired
+        return value
+
+    @staticmethod
+    def _sql(call):
+        return str(call.args[0])
+
+    async def test_busy_day_lock_returns_503_without_planning_or_creating(self):
+        db = MagicMock()
+        db.execute = AsyncMock(return_value=self._lock_result(False))
+        db.get = AsyncMock()
+        db.commit = AsyncMock()
+        with (
+            patch.object(daily, "create_satellite_batch_jobs", new=AsyncMock()) as create,
+            patch.object(daily, "publish_api_task") as publish,
+            self.assertRaises(HTTPException) as ctx,
+        ):
+            await daily.prepare_daily(db, DAY)
+        exc = ctx.exception
+        self.assertEqual(exc.status_code, 503)
+        self.assertEqual(exc.headers, {"Retry-After": "30"})
+        self.assertEqual(exc.detail["code"], "daily_satellite_locked")
+        self.assertEqual(exc.detail["as_of_date"], DAY.isoformat())
+        self.assertIn("pg_try_advisory_xact_lock(736401", self._sql(db.execute.await_args))
+        self.assertEqual(db.execute.await_count, 1)
+        db.get.assert_not_awaited()
+        db.add.assert_not_called()
+        db.commit.assert_not_awaited()
+        create.assert_not_awaited()
+        publish.assert_not_called()
+
+    async def test_route_returns_503_body_and_retry_after_when_locked(self):
+        from fastapi.testclient import TestClient
+
+        from app.core.database import get_db
+        from app.core.rate_limit import limiter
+        from app.main import app
+        from app.routers import internal_schedule
+
+        db = MagicMock()
+        db.execute = AsyncMock(return_value=self._lock_result(False))
+
+        async def override_db():
+            yield db
+
+        auth_dep = internal_schedule.InternalAuth.__metadata__[0].dependency
+        app.dependency_overrides[get_db] = override_db
+        app.dependency_overrides[auth_dep] = lambda: None
+        try:
+            with patch.object(limiter, "enabled", False), TestClient(app) as client:
+                response = client.post(
+                    f"/v1/internal/schedule/daily-satellite?as_of={DAY.isoformat()}"
+                )
+        finally:
+            app.dependency_overrides.pop(get_db, None)
+            app.dependency_overrides.pop(auth_dep, None)
+        self.assertEqual(response.status_code, 503, response.text)
+        self.assertEqual(response.headers.get("retry-after"), "30")
+        self.assertEqual(
+            response.json()["detail"],
+            {
+                "code": "daily_satellite_locked",
+                "message": "这一统计日已有一轮每日遥感调度在执行，请稍后重试",
+                "as_of_date": DAY.isoformat(),
+            },
+        )
+        self.assertNotIn("run_id", response.json())
+
+    async def test_existing_run_releases_day_lock_before_legacy_dispatch(self):
+        a, b = satellite_job("pending"), satellite_job("pending")
+        run = run_with([a, b])
+        run.progress_json["dispatched_job_ids"] = [str(a.id)]
+        db = MagicMock()
+        events = []
+        db.get = AsyncMock(return_value=run)
+        db.execute = AsyncMock(
+            side_effect=[self._lock_result(True), result(lands=[b])]
+        )
+        db.commit = AsyncMock(side_effect=lambda: events.append("commit"))
+
+        def publish(**kwargs):
+            events.append(("publish", kwargs["task_id"]))
+            return "queued"
+
+        with patch.object(daily, "publish_api_task", side_effect=publish):
+            out = await daily.prepare_daily(db, DAY)
+        self.assertEqual(out["run_id"], str(run.id))
+        self.assertEqual(events[0], "commit")
+        self.assertIn(("publish", str(b.id)), events)
+        self.assertNotIn(("publish", str(a.id)), events)
+        self.assertEqual(sorted(out["dispatched_job_ids"]), sorted([str(a.id), str(b.id)]))
+        db.add.assert_not_called()
+
+    async def test_new_run_is_created_once_and_reused_on_next_call(self):
+        lands = [local_land("A"), local_land("B", 2000)]
+        created = [satellite_job("pending")]
+        objects = {}
+        db = MagicMock()
+        db.get = AsyncMock(side_effect=lambda model, key: objects.get(key))
+        db.add.side_effect = lambda obj: objects.setdefault(obj.id, obj)
+        db.commit = AsyncMock()
+        db.execute = AsyncMock(
+            side_effect=[
+                self._lock_result(True),
+                result(lands=lands),
+                self._lock_result(True),
+            ]
+        )
+        with (
+            patch.object(daily, "find_invalid_satellite_lands", new=AsyncMock(return_value=set())),
+            patch.object(
+                daily,
+                "create_satellite_batch_jobs",
+                new=AsyncMock(return_value=([object()], created, {})),
+            ) as create,
+            patch.object(daily, "publish_api_task") as publish,
+        ):
+            out = await daily.prepare_daily(db, DAY)
+            again = await daily.prepare_daily(db, DAY)
+        create.assert_awaited_once()
+        self.assertEqual(out["run_id"], str(daily.run_id_for(DAY)))
+        self.assertEqual(again["run_id"], out["run_id"])
+        self.assertEqual(len(objects), 1)
+        publish.assert_not_called()
+
+
 class FinalizeTests(unittest.IsolatedAsyncioTestCase):
     async def finalize(self, job, *, missing=0, age=0):
         run = run_with([job], age=age)
