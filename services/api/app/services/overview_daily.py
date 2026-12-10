@@ -17,7 +17,6 @@ from sqlalchemy.orm import load_only
 from agric_satellite_analysis_common.scheduled_land_filter import (
     MAX_SCHEDULE_LAND_AREA_MU,
 )
-from agric_satellite_analysis_common.settings import settings as common_settings
 from agric_satellite_analysis_common.task_priority import BACKGROUND_TASK_PRIORITY
 from app.core.config import settings
 from app.models.tables import Job, LandParcel, SatelliteJobProductReceipt
@@ -301,8 +300,12 @@ async def _redispatch_failed_work_item_jobs(
 
 
 def daily_satellite_schedule_enabled() -> bool:
-    """与 Beat 共用 SCHEDULE_DAILY_SATELLITE_ENABLED；默认关闭。"""
-    return bool(common_settings.schedule_daily_satellite_enabled)
+    """代码级关闭开关；不受 SCHEDULE_DAILY_SATELLITE_ENABLED 环境变量影响。"""
+    from agric_satellite_analysis_common.settings import (
+        daily_satellite_schedule_enabled as code_switch,
+    )
+
+    return code_switch()
 
 
 def disabled_daily_summary(day: date) -> dict[str, Any]:
@@ -319,7 +322,7 @@ def disabled_daily_summary(day: date) -> dict[str, Any]:
         "invalid_land_ids": [],
         "dispatched_job_ids": [],
         "error": None,
-        "message": "每日卫星调度已关闭（SCHEDULE_DAILY_SATELLITE_ENABLED=false）",
+        "message": "每日卫星调度已在代码中关闭（DAILY_SATELLITE_SCHEDULE_CODE_ENABLED=False）",
     }
 
 
@@ -551,7 +554,7 @@ async def finalize_daily(db: AsyncSession, run_id: uuid.UUID) -> dict[str, Any]:
             "disabled": True,
             "phase": "disabled",
             "error": None,
-            "message": "每日卫星调度已关闭（SCHEDULE_DAILY_SATELLITE_ENABLED=false）",
+            "message": "每日卫星调度已在代码中关闭（DAILY_SATELLITE_SCHEDULE_CODE_ENABLED=False）",
         }
     run = (
         await db.execute(

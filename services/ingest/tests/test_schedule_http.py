@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import json
 import sys
 import threading
@@ -355,18 +356,20 @@ class DailySatelliteScheduleTests(unittest.TestCase):
         )
         self.enabled.start()
         self.addCleanup(self.enabled.stop)
+        # 开启路径测试：显式打开代码级开关。
         self.schedule_on = patch(
-            "agric_satellite_analysis_common.settings.settings.schedule_daily_satellite_enabled",
+            "agric_satellite_analysis_common.settings.DAILY_SATELLITE_SCHEDULE_CODE_ENABLED",
             True,
         )
         self.schedule_on.start()
         self.addCleanup(self.schedule_on.stop)
 
-    def test_disabled_schedule_returns_completed_without_http_or_retry(self):
+    def test_env_true_but_code_switch_off_ends_without_http_or_retry(self):
         self.schedule_on.stop()
         with (
+            patch.dict(os.environ, {"SCHEDULE_DAILY_SATELLITE_ENABLED": "true"}),
             patch(
-                "agric_satellite_analysis_common.settings.settings.schedule_daily_satellite_enabled",
+                "agric_satellite_analysis_common.settings.DAILY_SATELLITE_SCHEDULE_CODE_ENABLED",
                 False,
             ),
             patch(

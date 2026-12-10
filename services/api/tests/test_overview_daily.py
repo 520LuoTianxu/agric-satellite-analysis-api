@@ -1,6 +1,7 @@
 """验证每日增量范围、批次恢复、MQ入库屏障与不可变历史的各级汇总。"""
 
 import json
+import os
 import unittest
 import uuid
 from datetime import date, datetime, timedelta, timezone
@@ -195,13 +196,17 @@ class PrepareTests(unittest.IsolatedAsyncioTestCase):
         self._enabled.start()
         self.addCleanup(self._enabled.stop)
 
-    async def test_disabled_returns_completed_without_lock_or_planning(self):
+    async def test_env_true_but_code_switch_off_skips_lock_and_planning(self):
         self._enabled.stop()
         db = MagicMock()
         db.execute = AsyncMock()
         db.get = AsyncMock()
         with (
-            patch.object(daily, "daily_satellite_schedule_enabled", return_value=False),
+            patch.dict(os.environ, {"SCHEDULE_DAILY_SATELLITE_ENABLED": "true"}),
+            patch(
+                "agric_satellite_analysis_common.settings.DAILY_SATELLITE_SCHEDULE_CODE_ENABLED",
+                False,
+            ),
             patch.object(daily, "create_satellite_batch_jobs", new=AsyncMock()) as create,
             patch.object(daily, "publish_api_task") as publish,
         ):
@@ -486,11 +491,17 @@ class FinalizeTests(unittest.IsolatedAsyncioTestCase):
         self._enabled.start()
         self.addCleanup(self._enabled.stop)
 
-    async def test_disabled_finalize_returns_completed_without_db(self):
+    async def test_env_true_but_code_switch_off_finalize_ends_without_db(self):
         self._enabled.stop()
         db = MagicMock()
         db.execute = AsyncMock()
-        with patch.object(daily, "daily_satellite_schedule_enabled", return_value=False):
+        with (
+            patch.dict(os.environ, {"SCHEDULE_DAILY_SATELLITE_ENABLED": "true"}),
+            patch(
+                "agric_satellite_analysis_common.settings.DAILY_SATELLITE_SCHEDULE_CODE_ENABLED",
+                False,
+            ),
+        ):
             out = await daily.finalize_daily(db, daily.run_id_for(DAY))
         self.assertTrue(out["disabled"])
         self.assertEqual(out["status"], "completed")
@@ -808,14 +819,12 @@ class PublicRouteTests(unittest.TestCase):
                     "app.routers.agri_overview.read_daily_history",
                     new=AsyncMock(return_value=[{"as_of_date": "2026-09-15"}]),
                 ) as history,
-                patch(
-                    "agric_satellite_analysis_common.settings.settings.schedule_daily_satellite_enabled",
-                    False,
-                ),
+                patch.dict(os.environ, {"SCHEDULE_DAILY_SATELLITE_ENABLED": "true"}),
                 TestClient(app) as client,
             ):
                 response = client.get("/v1/agri/overview/daily")
                 self.assertEqual(response.status_code, 200, response.text)
+                # 环境变量为 true，但代码级开关关闭，展示也应为未启用。
                 self.assertFalse(response.json()["schedule"]["enabled"])
                 self.assertEqual(
                     response.json()["stats"]["filters"]["as_of_date"], "2026-09-15"

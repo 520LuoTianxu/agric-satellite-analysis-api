@@ -8,7 +8,11 @@ from typing import Any
 from celery import Celery
 from celery.schedules import crontab
 
-from agric_satellite_analysis_common.settings import CommonSettings, settings
+from agric_satellite_analysis_common.settings import (
+    DAILY_SATELLITE_SCHEDULE_CODE_ENABLED,
+    CommonSettings,
+    settings,
+)
 from agric_satellite_analysis_common.task_priority import (
     CELERY_PRIORITY_STEPS,
     TASK_PRIORITY_MAX,
@@ -133,6 +137,10 @@ def enabled_beat_schedule(
         name: dict(entry)
         for name, entry in BEAT_SCHEDULE.items()
         if getattr(cfg, BEAT_SWITCHES[name])
+        and (
+            name != "refresh-satellite-overview-daily"
+            or DAILY_SATELLITE_SCHEDULE_CODE_ENABLED
+        )
     }
 
 

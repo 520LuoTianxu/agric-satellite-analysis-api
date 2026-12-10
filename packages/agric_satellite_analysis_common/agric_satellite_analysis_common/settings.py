@@ -147,3 +147,14 @@ def resolve_sync_database_url(
 def sync_database_url() -> str:
     """Return a sync SQLAlchemy URL (psycopg2)."""
     return resolve_sync_database_url(settings.database_url_sync, settings.database_url)
+
+
+# 每日卫星调度的代码级关闭开关（不是 pydantic 字段，因此不会被任何环境变量或 .env 覆盖）。
+# 下载机/API 机的 .env 里 SCHEDULE_DAILY_SATELLITE_ENABLED=true，所以不能靠该环境变量关闭。
+# 以后重新打开：把此常量改为 True 并发布代码；此时仍需环境变量为 true，Beat 才会注册。
+DAILY_SATELLITE_SCHEDULE_CODE_ENABLED = False
+
+
+def daily_satellite_schedule_enabled() -> bool:
+    """每日卫星调度是否启用：只看代码级开关，忽略 SCHEDULE_DAILY_SATELLITE_ENABLED 环境变量。"""
+    return bool(DAILY_SATELLITE_SCHEDULE_CODE_ENABLED)

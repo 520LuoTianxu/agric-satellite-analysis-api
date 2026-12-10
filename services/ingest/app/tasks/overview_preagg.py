@@ -83,10 +83,11 @@ def refresh_daily_satellite(
         from datetime import datetime, timedelta, timezone
 
         as_of = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
-    # 与 Beat/API 共用开关：已排队的重试在关闭后直接终态，不再打 prepare/finalize。
-    from agric_satellite_analysis_common.settings import settings as common_settings
+    # 代码级关闭开关：不受 SCHEDULE_DAILY_SATELLITE_ENABLED 环境变量影响；
+    # 已排队的重试在关闭后直接终态，不再打 prepare/finalize。
+    from agric_satellite_analysis_common.settings import daily_satellite_schedule_enabled
 
-    if not common_settings.schedule_daily_satellite_enabled:
+    if not daily_satellite_schedule_enabled():
         logger.info("overview_daily_disabled", as_of=as_of, run_id=run_id)
         return {
             "status": "completed",
@@ -94,7 +95,7 @@ def refresh_daily_satellite(
             "as_of": as_of,
             "run_id": run_id,
             "phase": "disabled",
-            "message": "每日卫星调度已关闭（SCHEDULE_DAILY_SATELLITE_ENABLED=false）",
+            "message": "每日卫星调度已在代码中关闭（DAILY_SATELLITE_SCHEDULE_CODE_ENABLED=False）",
         }
     try:
         if run_id is None:

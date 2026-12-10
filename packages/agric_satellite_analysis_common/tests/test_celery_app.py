@@ -112,13 +112,24 @@ class CeleryRedisTransportTests(unittest.TestCase):
         defaults = {attribute: False for attribute in BEAT_SWITCHES.values()}
         for name, attribute in BEAT_SWITCHES.items():
             cfg = CommonSettings(_env_file=None, **{**defaults, attribute: True})
-            self.assertEqual(set(enabled_beat_schedule(cfg)), {name})
+            expected = {name}
+            if name == "refresh-satellite-overview-daily":
+                expected = set()
+            self.assertEqual(set(enabled_beat_schedule(cfg)), expected)
 
     def test_all_switches_can_be_enabled_explicitly(self):
         cfg = CommonSettings(
             _env_file=None, **{attribute: True for attribute in BEAT_SWITCHES.values()}
         )
-        self.assertEqual(set(enabled_beat_schedule(cfg)), set(BEAT_SWITCHES))
+        self.assertEqual(
+            set(enabled_beat_schedule(cfg)),
+            set(BEAT_SWITCHES) - {"refresh-satellite-overview-daily"},
+        )
+        with patch(
+            "agric_satellite_analysis_common.celery_app.DAILY_SATELLITE_SCHEDULE_CODE_ENABLED",
+            True,
+        ):
+            self.assertEqual(set(enabled_beat_schedule(cfg)), set(BEAT_SWITCHES))
 
     def test_env_boolean_values_control_registration(self):
         env = {attribute.upper(): "false" for attribute in BEAT_SWITCHES.values()}
@@ -126,14 +137,25 @@ class CeleryRedisTransportTests(unittest.TestCase):
             self.assertEqual(enabled_beat_schedule(CommonSettings(_env_file=None)), {})
             os.environ["SCHEDULE_DAILY_SATELLITE_ENABLED"] = "true"
             cfg = CommonSettings(_env_file=None)
-            self.assertEqual(
-                set(enabled_beat_schedule(cfg)), {"refresh-satellite-overview-daily"}
-            )
+            # 代码级开关关闭：环境变量为 true 也不注册每日卫星调度。
+            self.assertEqual(enabled_beat_schedule(cfg), {})
             with patch("agric_satellite_analysis_common.celery_app.settings", cfg):
                 app = create_celery_app(name="beat-enabled", with_beat_schedule=True)
+            self.assertEqual(dict(app.conf.beat_schedule or {}), {})
+            os.environ["SCHEDULE_DAILY_WEATHER_ENABLED"] = "true"
+            cfg = CommonSettings(_env_file=None)
             self.assertEqual(
-                set(app.conf.beat_schedule), {"refresh-satellite-overview-daily"}
+                set(enabled_beat_schedule(cfg)), {"fetch-weather-daily"}
             )
+            # 代码级开关打开后，每日卫星调度才随环境变量注册。
+            with patch(
+                "agric_satellite_analysis_common.celery_app.DAILY_SATELLITE_SCHEDULE_CODE_ENABLED",
+                True,
+            ):
+                self.assertEqual(
+                    set(enabled_beat_schedule(cfg)),
+                    {"fetch-weather-daily", "refresh-satellite-overview-daily"},
+                )
 
     def test_create_celery_app_inherits_shared_transport(self) -> None:
         expected = celery_app_config()
