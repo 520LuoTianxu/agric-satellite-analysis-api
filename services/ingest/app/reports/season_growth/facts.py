@@ -187,6 +187,44 @@ def load_agri_s2_rows(
     return out
 
 
+def season_growth_ndvi_dip_dates(rows: list[dict[str, Any]]) -> set[str]:
+    """季报口径：可靠邻居 = 官方可用景（official 为 True，与曲线实心点和收获判定一致）。"""
+    from agric_satellite_analysis_common.ndvi_dip import (
+        ndvi_dip_rebound_dates_from_rows,
+    )
+
+    ordered = sorted(
+        (r for r in rows or [] if isinstance(r, dict)),
+        key=lambda r: (str(r.get("date") or "")[:10], str(r.get("scene_id") or "")),
+    )
+    return ndvi_dip_rebound_dates_from_rows(
+        ordered,
+        is_reliable=lambda r: r.get("official") is True,
+        value_key="ndvi_avg",
+    )
+
+
+def _load_optical_neighbor_context(
+    session: "Session",
+    land_id: str,
+    start: date,
+    end: date,
+) -> list[dict[str, Any]]:
+    """窗口前后各 OPTICAL_NEIGHBOR_CONTEXT_DAYS 天、窗口之外的哨兵二号，只用来找邻居。"""
+    from agric_satellite_analysis_common.biweekly.scene_rows import (
+        OPTICAL_NEIGHBOR_CONTEXT_DAYS,
+    )
+
+    out: list[dict[str, Any]] = []
+    before_start = start - timedelta(days=OPTICAL_NEIGHBOR_CONTEXT_DAYS)
+    if before_start <= start - timedelta(days=1):
+        out.extend(load_agri_s2_rows(session, land_id, before_start, start - timedelta(days=1)))
+    after_end = end + timedelta(days=OPTICAL_NEIGHBOR_CONTEXT_DAYS)
+    if end + timedelta(days=1) <= after_end:
+        out.extend(load_agri_s2_rows(session, land_id, end + timedelta(days=1), after_end))
+    return out
+
+
 def load_agri_s1_rows(
     session: "Session",
     land_id: str,
@@ -449,10 +487,14 @@ def _prior_year_comparison(
         prior_end = end - timedelta(days=365)
 
     rows = load_agri_s2_rows(session, str(land_id), prior_start, prior_end)
+    # 去年同期对比同样排除 NDVI 突降又回升的日期；邻居含对比窗口前后补读的光学景。
+    prior_dip = season_growth_ndvi_dip_dates(
+        [*_load_optical_neighbor_context(session, str(land_id), prior_start, prior_end), *rows]
+    )
     ndvi = [
         {"date": r["date"], "value": r["ndvi_avg"]}
         for r in rows
-        if r.get("ndvi_avg") is not None
+        if r.get("ndvi_avg") is not None and str(r.get("date") or "")[:10] not in prior_dip
     ]
     if len(ndvi) < 2:
         return None
@@ -1795,11 +1837,13 @@ def build_season_facts(
         pass
 
     prior_s2_http: list[dict[str, Any]] = []
+    neighbor_context: list[dict[str, Any]] = []
     if http_inputs is not None:
         field_meta = dict(http_inputs.get("land") or {})
         s2 = list(http_inputs.get("s2_rows") or [])
         s1 = list(http_inputs.get("s1_rows") or [])
         prior_s2_http = list(http_inputs.get("prior_s2_rows") or [])
+        neighbor_context = list(http_inputs.get("optical_neighbor_context") or [])
     else:
         if session is None:
             raise ValueError(
@@ -1819,6 +1863,7 @@ def build_season_facts(
         }
         s2 = load_agri_s2_rows(session, land_id, start, end)
         s1 = load_agri_s1_rows(session, land_id, start, end)
+        neighbor_context = _load_optical_neighbor_context(session, land_id, start, end)
 
     window = {
         "start_date": start.isoformat(),
@@ -1834,9 +1879,15 @@ def build_season_facts(
         raise ValueError(
             f"窗口内无地块遥感数据 (land_id={land_id}, {start}~{end})"
         )
+    # NDVI 突降又回升：比前一个官方观测低超过 0.25 且比后一个官方观测低超过 0.15 的日期，
+    # 从本报告的 NDVI 时序、收获判定和 S2 附录中去掉；邻居可来自窗口前后补读的光学景。
+    ndvi_dip_excluded = season_growth_ndvi_dip_dates([*neighbor_context, *s2])
+    # 只去掉这些日期的 NDVI：NDMI/EVI 等其他指数和干旱判定沿用原有口径。
+    s2_ndvi = [r for r in s2 if str(r.get("date") or "")[:10] not in ndvi_dip_excluded]
+
     ndvi_ts = [
         {"date": r["date"], "value": round(r["ndvi_avg"], 4), "official": r["official"]}
-        for r in s2
+        for r in s2_ndvi
         if r.get("ndvi_avg") is not None
     ]
     ndmi_ts = [
@@ -1844,7 +1895,7 @@ def build_season_facts(
         for r in s2
         if r.get("ndmi_avg") is not None
     ]
-    official_s2 = [r for r in s2 if r.get("official")]
+    official_s2 = [r for r in s2_ndvi if r.get("official")]
     clear_s2 = [r for r in s2 if r.get("clear")]
     harvest_pts = [
         {
@@ -1854,7 +1905,7 @@ def build_season_facts(
             "official": r.get("official"),
             "decloud_quality": r.get("decloud_quality"),
         }
-        for r in s2
+        for r in s2_ndvi
         if r.get("ndvi_avg") is not None
     ]
     harvest = detect_harvest(harvest_pts, window=window)
@@ -1902,7 +1953,9 @@ def build_season_facts(
         },
     }
 
-    s2_appendix = _build_s2_appendix(s2 if s2 else [], drought)
+    s2_appendix = _build_s2_appendix(
+        [r for r in s2 if str(r.get("date") or "")[:10] not in ndvi_dip_excluded], drought
+    )
     s1_appendix = _build_s1_appendix(flood)
     peak_month = None
     if peak and peak.get("date"):
@@ -2028,6 +2081,7 @@ def build_season_facts(
         "flood": flood,
         "harvest": harvest_dict,
         "prior_year": prior,
+        "ndvi_dip_excluded_dates": sorted(ndvi_dip_excluded),
         "methodology": _methodology(),
         "timeline": timeline,
         "s2_appendix": s2_appendix,

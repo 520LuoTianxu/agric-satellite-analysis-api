@@ -22,6 +22,7 @@ from agric_satellite_analysis_common.biweekly.scene_rows import (  # noqa: F401
     to_observation as _to_observation,
     to_radar_observation as _to_radar_observation,
     weather_row as _weather_row,
+    OPTICAL_NEIGHBOR_CONTEXT_DAYS,
 )
 
 SCENE_SQL = """
@@ -284,6 +285,74 @@ async def load_scene_observations(
             land_id=land_id,
             start=start,
             end_exclusive=end_exclusive,
+            job_id=job_id,
+        )
+        return None
+
+
+# NDVI 突降又回升规则要看窗口外最近的前后可靠观测。哨兵二号约 5 天一次过境，
+# 连续阴雨时可靠观测可能隔几周；前后各 60 天通常能覆盖到，又不会把整季历史都读进来。
+
+OPTICAL_NEIGHBOR_SQL = """
+SELECT land_id, date, sensor, scene_id,
+       ndvi_avg, evi_avg, ndre_avg, ndmi_avg,
+       cloud_cover, parcel_cloud_cover_pct
+FROM agric_satellite.parcel_scene_products
+WHERE land_id = :land_id
+  AND sensor = 'S2'
+  AND date >= :start
+  AND date < :end_exclusive
+ORDER BY date, scene_id
+"""
+
+
+def optical_neighbor_bounds(
+    start: str, end_exclusive: str, *, days: int = OPTICAL_NEIGHBOR_CONTEXT_DAYS
+) -> tuple[str, str]:
+    """[start - days, end_exclusive + days)，用来给突降又回升规则找窗口外邻居。"""
+    first = _as_bind_date(start) - timedelta(days=days)
+    last = _as_bind_date(end_exclusive) + timedelta(days=days)
+    return first.isoformat(), last.isoformat()
+
+
+async def load_optical_neighbor_context(
+    land_id: str,
+    start: str,
+    end_exclusive: str,
+    *,
+    job_id: str | None = None,
+) -> list[dict[str, Any]] | None:
+    """本期窗口前后各一段时间的哨兵二号观测，只供 NDVI 突降又回升规则找邻居。
+
+    None 表示读取失败：此时只用本期和前期已有的观测找邻居，不把出报打成失败。
+    """
+    if not (settings.database_url or "").strip():
+        return None
+    try:
+        context_start, context_end = optical_neighbor_bounds(start, end_exclusive)
+    except ValueError:
+        return None
+    try:
+        from app.core.database import async_session
+
+        async with async_session() as db:
+            result = await db.execute(
+                text(OPTICAL_NEIGHBOR_SQL),
+                {
+                    "land_id": str(land_id),
+                    "start": _as_bind_date(context_start),
+                    "end_exclusive": _as_bind_date(context_end),
+                },
+            )
+            rows = [dict(row) for row in result.mappings().all()]
+        return [_to_observation(row) for row in rows]
+    except Exception as exc:  # noqa: BLE001
+        _log_query_failed(
+            "biweekly_optical_neighbor_query_failed",
+            exc,
+            land_id=land_id,
+            start=context_start,
+            end_exclusive=context_end,
             job_id=job_id,
         )
         return None

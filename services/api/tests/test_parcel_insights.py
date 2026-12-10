@@ -198,7 +198,8 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             point("2024-01-05", 0.4),
             point("2024-03-05", 0.8),
             point("2024-12-10", 0.8),
-            point("2025-01-05", 0.5),
+            # 0.62：相对前后官方观测（0.8 / 0.9）的降幅不超过 0.25，不会被 NDVI 突降又回升规则排除。
+            point("2025-01-05", 0.62),
             {
                 **point("2025-02-06", 0.15),
                 "official": False,
@@ -230,7 +231,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             ),
         ):
             item = (await build_insights(db, body))["items"][0]
-        self.assertEqual(item["summary"]["mean_ndvi"], 0.5)
+        self.assertEqual(item["summary"]["mean_ndvi"], 0.62)
         self.assertEqual(
             item["rainfall"], {"mm": 2, "observed_days": 1, "period_days": 59}
         )

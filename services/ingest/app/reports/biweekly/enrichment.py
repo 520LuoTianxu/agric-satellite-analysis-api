@@ -357,6 +357,15 @@ def _stage_by_date(phase: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return out
 
 
+def ndvi_dip_excluded_dates(facts: dict[str, Any]) -> set[str]:
+    """Dates the facts builder excluded by the NDVI dip-and-rebound rule."""
+    return {
+        _as_day(day)
+        for day in facts.get("ndvi_dip_excluded_dates") or []
+        if _as_day(day)
+    }
+
+
 def build_metric_series(
     facts: dict[str, Any],
     products: list[dict[str, Any]],
@@ -374,8 +383,11 @@ def build_metric_series(
     phase = facts.get("phase") or {}
     stages = _stage_by_date(phase)
 
+    dip_dates = ndvi_dip_excluded_dates(facts)
     current = _in_period_products(products, start, end_exclusive, optical_days=optical_days)
     prior = last_prior_period_products(products, start, optical_days=optical_days) if start else []
+    current = [product for product in current if _as_day(product.get("date")) not in dip_dates]
+    prior = [product for product in prior if _as_day(product.get("date")) not in dip_dates]
     by_date: dict[str, dict[str, Any]] = {}
     for product in prior + current:
         if _columns(product):
@@ -385,6 +397,8 @@ def build_metric_series(
     for key in ("prior_observations", "observations"):
         for row in facts.get(key) or []:
             if isinstance(row, dict) and _as_day(row.get("date")):
+                if _as_day(row.get("date")) in dip_dates:
+                    continue
                 fact_rows[_as_day(row.get("date"))] = row
     for product in prior + current:
         fact_rows.setdefault(_as_day(product.get("date")), _observation_from_product(product))
@@ -605,6 +619,8 @@ def enrich_official_report_facts(
     start = _as_day(period.get("start"))
     if loaded and not filled.get("prior_observations"):
         earlier = last_prior_period_products(loaded, start, optical_days=filled.get("optical_days"))
+        dip_dates = ndvi_dip_excluded_dates(filled)
+        earlier = [item for item in earlier if _as_day(item.get("date")) not in dip_dates]
         if earlier:
             filled["prior_observations"] = [_observation_from_product(item) for item in earlier]
 

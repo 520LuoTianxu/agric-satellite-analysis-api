@@ -912,6 +912,12 @@ def load_land_bundle(
         window_months,
     )
 
+    from agric_satellite_analysis_common.land_assessment_ndvi import exclude_ndvi_dip_rows
+
+    # NDVI 突降又回升（比前一个可靠观测低超过 0.25 且比后一个可靠观测低超过 0.15）的日期，
+    # 不进入评估的 NDVI 时序、评分和物候；库里的原始 NDVI 不动。
+    indices, ndvi_dip_excluded = exclude_ndvi_dip_rows(indices)
+
     phenology = infer_index_rows(indices)
     season_months = window_months(phenology["windows"])
     crop_label = crop_name_zh(crop_key)
@@ -948,6 +954,7 @@ def load_land_bundle(
         },
         "indices": indices,
         "indices_source": source,
+        "ndvi_dip_excluded_dates": ndvi_dip_excluded,
         "soil": soil,
         "weather_summary": wsum,
         "weather_stress": wstress,
@@ -1002,8 +1009,10 @@ def load_bundle_from_dir(data_dir: Path) -> dict[str, Any]:
                         "quality_score": float(r.get("quality_score") or 0.5),
                     }
                 )
+    from agric_satellite_analysis_common.land_assessment_ndvi import exclude_ndvi_dip_rows
     from app.core.crops import crop_name_zh
 
+    indices, ndvi_dip_excluded = exclude_ndvi_dip_rows(indices)
     area_ha = float(field.get("area_ha") or 0)
     return {
         "field": {
@@ -1029,6 +1038,7 @@ def load_bundle_from_dir(data_dir: Path) -> dict[str, Any]:
         },
         "indices": indices,
         "indices_source": "fixture",
+        "ndvi_dip_excluded_dates": ndvi_dip_excluded,
         "soil": soil,
         "weather_summary": wsum,
         "weather_stress": wstress,

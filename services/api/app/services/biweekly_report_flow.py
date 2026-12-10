@@ -35,6 +35,7 @@ from app.services.biweekly_dispatch import (
 from app.services.biweekly_scenes import (
     RADAR_BASELINE_LOOKBACK_DAYS,
     load_land_meta,
+    load_optical_neighbor_context,
     load_radar_baseline,
     load_scene_observations,
     load_weather_series,
@@ -132,6 +133,10 @@ async def _enrich_payload(
     prior_obs = await _last_optical_observations(land_id, periods, period["period_id"])
     if prior_obs is None:
         prior_obs = []
+    # 窗口前后的光学景，供 NDVI 突降又回升规则找窗口外邻居；读失败为 None，不影响出报。
+    neighbor_context = await load_optical_neighbor_context(
+        land_id, period["start"], period["end_exclusive"], job_id=job_id
+    )
     meta = await load_land_meta(land_id)
     start = period["start"]
     end_inclusive = period.get("end_inclusive") or period["end_exclusive"]
@@ -151,6 +156,7 @@ async def _enrich_payload(
     fields = {
         "observations_override": observations,
         "prior_observations_override": prior_obs,
+        "optical_neighbor_context": neighbor_context,
         "observation_source": "parcel_scene_products",
         "land_name": (meta or {}).get("land_name"),
         "weather_daily": weather_daily,

@@ -15,6 +15,8 @@ from typing import Any
 
 OPTICAL_CLOUD_LIMIT_PCT = 30.0
 OPTICAL_INDEX_COLUMNS = ("ndvi_avg", "evi_avg", "ndre_avg", "ndmi_avg")
+# NDVI 突降又回升规则找窗口外邻居时，本期窗口前后各延伸的天数（接口机与离线出报一致）。
+OPTICAL_NEIGHBOR_CONTEXT_DAYS = 60
 
 
 def as_day(value: Any) -> str:
@@ -168,3 +170,39 @@ def weather_row(row: dict[str, Any]) -> dict[str, Any]:
         "precipitation_mm": num("precipitation_sum"),
         "et0_mm": num("et0_fao_mm"),
     }
+
+
+def biweekly_ndvi_reliable(row: dict[str, Any]) -> bool:
+    """双周报口径下可作 NDVI 可靠邻居的光学观测。
+
+    与报告采用规则一致：已换算的观测看 quality_status == eligible_descriptive；
+    原始景行用 eligible_optical（哨兵二号、地块云量缺失时用整景云量、不超过 30%、有指数值）。
+    双周报没有「地块像素晴空 >= 80%」例外，这里也不加。
+    """
+    status = row.get("quality_status")
+    if status is not None:
+        if status != "eligible_descriptive":
+            return False
+        sensor = as_sensor(row.get("sensor"))
+        return sensor in ("", "S2")
+    return eligible_optical(row)
+
+
+def biweekly_ndvi_dip_dates(
+    *row_groups: list[dict[str, Any]] | None,
+) -> set[str]:
+    """NDVI 突降又回升日期，邻居可来自本期窗口之外。
+
+    各组按时间合并；同一天的采用判断见 ndvi_dip.daily_ndvi_series。
+    """
+    from agric_satellite_analysis_common.ndvi_dip import (
+        ndvi_dip_rebound_dates_from_rows,
+    )
+
+    rows: list[dict[str, Any]] = []
+    for group in row_groups:
+        for row in group or []:
+            if isinstance(row, dict):
+                rows.append(row)
+    rows.sort(key=lambda row: (as_day(row.get("date")), str(row.get("scene_id") or "")))
+    return ndvi_dip_rebound_dates_from_rows(rows, is_reliable=biweekly_ndvi_reliable)

@@ -7,7 +7,7 @@ have no field UUID, tag lookup, or compatibility mapping logic.
 from __future__ import annotations
 
 import asyncio
-from datetime import date
+from datetime import date, timedelta
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -278,6 +278,9 @@ def _sync_load_season_growth_inputs(
 
     from sqlalchemy import text as sa_text
 
+    from agric_satellite_analysis_common.biweekly.scene_rows import (
+        OPTICAL_NEIGHBOR_CONTEXT_DAYS,
+    )
     from app.core.agri_classify import (
         CLOUD_MAX_PCT,
         cloud_pct,
@@ -341,13 +344,18 @@ def _sync_load_season_growth_inputs(
             ),
             {
                 "land_id": land_id,
-                "date_from": start.isoformat(),
-                "date_to": end.isoformat(),
+                "date_from": (start - timedelta(days=OPTICAL_NEIGHBOR_CONTEXT_DAYS)).isoformat(),
+                "date_to": (end + timedelta(days=OPTICAL_NEIGHBOR_CONTEXT_DAYS)).isoformat(),
             },
         ).mappings().all()
         s2_rows: list[dict[str, Any]] = []
         s1_rows: list[dict[str, Any]] = []
+        # 窗口前后各一段时间的哨兵二号，只供 NDVI 突降又回升规则找窗口外邻居，不进入报告正文。
+        optical_neighbor_context: list[dict[str, Any]] = []
         for item in scene_rows:
+            outside_window = not (start.isoformat() <= iso(item["date"]) <= end.isoformat())
+            if outside_window and item["sensor"] != "S2":
+                continue
             if item["sensor"] == "S2":
                 # 选景需保留云量来源和兼容标志，不能把缺少元数据误当作晴空原始景。
                 cloud = cloud_pct(
@@ -390,6 +398,8 @@ def _sync_load_season_growth_inputs(
                         "rgb_oss_key": item.get("rgb_oss_key"),
                     }
                 )
+                if outside_window:
+                    optical_neighbor_context.append(s2_rows.pop())
             elif item["sensor"] == "S1":
                 orbit = item.get("relative_orbit")
                 if orbit is None:
@@ -436,6 +446,7 @@ def _sync_load_season_growth_inputs(
             "date_to": end.isoformat(),
             "s2_rows": s2_rows,
             "s1_rows": s1_rows,
+            "optical_neighbor_context": optical_neighbor_context,
             "prior_s2_rows": [],
             "prior_window": {},
             "weather_daily": weather_daily,

@@ -13,7 +13,11 @@ from agric_satellite_analysis_common.lonlat_pixels import extract_pixels, is_lon
 from fastapi import HTTPException
 from sqlalchemy import select, text
 
+from agric_satellite_analysis_common.biweekly.scene_rows import (
+    OPTICAL_NEIGHBOR_CONTEXT_DAYS,
+)
 from agric_satellite_analysis_common.harvest_detect import detect_harvest
+from agric_satellite_analysis_common.ndvi_dip import ndvi_dip_rebound_dates_from_rows
 from agric_satellite_analysis_common.phenology import infer_phenology, number
 from app.core.agri_classify import is_decloud_product, is_official_optical_product
 from app.models.tables import LandParcel, WeatherDaily
@@ -259,12 +263,15 @@ async def load_points(
 ) -> dict[str, list[dict]]:
     """一次读取目标期和可选参照期的 S2 候选景，再按统一质量口径去重。"""
     # 将所选与参照日期并入同一条地块集合查询，并只取洞察所需字段，避免逐地块往返或扫描整段无关历史。
+    # 读取范围向前后各延伸一段时间，只为 NDVI 突降又回升规则找窗口外的前后可靠观测；
+    # 报告正文的序列仍按所选区间和参照区间裁剪。
+    margin = timedelta(days=OPTICAL_NEIGHBOR_CONTEXT_DAYS)
     params = {
         "land_ids": land_ids,
-        "start": start,
-        "end": end,
-        "ref_start": reference[0] if reference else start,
-        "ref_end": reference[1] if reference else end,
+        "start": start - margin,
+        "end": end + margin,
+        "ref_start": (reference[0] if reference else start) - margin,
+        "ref_end": (reference[1] if reference else end) + margin,
     }
     rows = (
         (
@@ -488,6 +495,27 @@ async def build_insights(db, request: InsightsRequest) -> dict[str, Any]:
     # fair 候选只参与物候复核，报告的指数、像元和同期对比沿用官方产品口径。
     all_points = {
         key: [point for point in points if point["official"]]
+        for key, points in phenology_points.items()
+    }
+    # NDVI 突降又回升：比前一个官方观测低超过 0.25 且比后一个官方观测低超过 0.15 的日期不采用。
+    # 邻居在含窗口外延伸段的官方序列上找。
+    dip_dates_by_land = {
+        key: ndvi_dip_rebound_dates_from_rows(
+            points, is_reliable=lambda row: True, value_key="ndvi"
+        )
+        for key, points in all_points.items()
+    }
+    all_points = {
+        key: [point for point in points if point["date"] not in dip_dates_by_land[key]]
+        for key, points in all_points.items()
+    }
+    # 物候复核用的候选景也去掉同一天，避免被排除的 NDVI 仍参与生育窗判断。
+    phenology_points = {
+        key: [
+            point
+            for point in points
+            if not (point["official"] and point["date"] in dip_dates_by_land.get(key, set()))
+        ]
         for key, points in phenology_points.items()
     }
     series = {

@@ -35,6 +35,7 @@ from agric_satellite_analysis_common.biweekly.plan_calendar import (
     iter_observation_periods,
 )
 from agric_satellite_analysis_common.biweekly.scene_rows import (
+    OPTICAL_NEIGHBOR_CONTEXT_DAYS,
     as_day,
     as_sensor,
     eligible_observations,
@@ -466,11 +467,24 @@ def build_period_facts(
     observations = observations_between(
         scene_rows, period["start"], period["end_exclusive"], source=observation_source
     )
+    # 与接口机一致：本期前后各 OPTICAL_NEIGHBOR_CONTEXT_DAYS 天的哨兵二号，只供突降又回升规则找邻居。
+    context_start = (
+        date.fromisoformat(str(period["start"])[:10]) - timedelta(days=OPTICAL_NEIGHBOR_CONTEXT_DAYS)
+    ).isoformat()
+    context_end = (
+        date.fromisoformat(str(period["end_exclusive"])[:10]) + timedelta(days=OPTICAL_NEIGHBOR_CONTEXT_DAYS)
+    ).isoformat()
+    neighbor_context = [
+        row
+        for row in observations_between(scene_rows, context_start, context_end, source=observation_source)
+        if as_sensor(row.get("sensor")) == "S2"
+    ]
     payload = {
         "observations_override": observations,
         "prior_observations_override": last_optical_observations(
             scene_rows, periods, period_id, source=observation_source
         ),
+        "optical_neighbor_context": neighbor_context,
         "observation_source": observation_source,
         "land_name": land_name,
         "s1_count": radar_count(observations),

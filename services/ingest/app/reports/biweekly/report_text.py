@@ -30,6 +30,7 @@ REJECT_REASONS = {
     "cloud_unreadable": "云量无法读取",
     "no_index_values": "无有效指数值",
     "excluded": "质量不符合要求",
+    "ndvi_dip_rebound": "NDVI较前后可靠观测明显偏低又回升",
 }
 
 

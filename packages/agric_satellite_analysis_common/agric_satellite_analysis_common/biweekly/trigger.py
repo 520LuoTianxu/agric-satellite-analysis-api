@@ -27,6 +27,8 @@ from .official_ref import (
     sha256_bytes,
 )
 from .official_store import latest_brief
+from .scene_rows import biweekly_ndvi_dip_dates
+from agric_satellite_analysis_common.ndvi_dip import NDVI_DIP_EXCLUSION_REASON
 from .phase_policy import (
     FORBIDDEN_REPORT_METRICS,
     POLICY_VERSION,
@@ -780,9 +782,13 @@ class TriggerService:
         observations = []
         rejected_optical = []
         radar_observations = []
+        # 窗口外的光学景只用来给突降又回升规则找前后可靠邻居，不进入报告正文。
+        outside_optical_context = []
         for row in source_rows:
             day = str(row.get("date"))[:10]
             if day >= period["end_exclusive"] or day < period["start"]:
+                if str(row.get("sensor") or "").strip().upper() == "S2":
+                    outside_optical_context.append(row)
                 continue
             if str(row.get("sensor") or "").strip().upper() == "S1":
                 # 同期查询已经带回的雷达景。这里只转交，不再查库。
@@ -820,12 +826,43 @@ class TriggerService:
             observations.append(row)
 
         enriched = self._attach_v8_metrics(period, observations)
+        prior_rows = self._prior_optics(job, period) if enriched else []
+        # NDVI 突降又回升：比前一个可靠观测低超过 0.25 且比后一个可靠观测低超过 0.15 → 本期和前期对比都不采用。
+        # 邻居序列 = 调用方补读的窗口前后光学景 + 本期全部光学景（含未采用）+ 前期对比景。
+        dip_context = (job.get("payload") or {}).get("optical_neighbor_context")
+        dip_dates = biweekly_ndvi_dip_dates(
+            dip_context if isinstance(dip_context, list) else None,
+            outside_optical_context,
+            [row for row in source_rows if str(row.get("sensor") or "").strip().upper() == "S2"],
+            prior_rows,
+            enriched,
+        )
+        dip_excluded_in_period: list[dict] = []
+        if dip_dates:
+            kept = []
+            for row in enriched:
+                if str(row.get("date"))[:10] in dip_dates:
+                    dip_excluded_in_period.append(row)
+                else:
+                    kept.append(row)
+            enriched = kept
+            for row in dip_excluded_in_period:
+                rejected_optical.append(
+                    {
+                        "date": str(row.get("date"))[:10],
+                        "reason": NDVI_DIP_EXCLUSION_REASON,
+                        "cloud_cover": row.get("cloud_cover"),
+                        "parcel_cloud_cover_pct": row.get("parcel_cloud_cover_pct"),
+                    }
+                )
+            prior_rows = [
+                row for row in prior_rows if str(row.get("date"))[:10] not in dip_dates
+            ]
         reference = None
         ref_id = job["payload"].get("reference_planting_instance_id")
         if ref_id:
             reference = self._load_reference(ref_id)
 
-        prior_rows = self._prior_optics(job, period) if enriched else []
         prior_dates = [str(row.get("date"))[:10] for row in prior_rows]
 
         native = job.get("payload", {}).get("native_plan") or None
@@ -899,6 +936,8 @@ class TriggerService:
             # 对比基准的逐日观测与本期一并下发，图表和文字才能用同一组日期，不各取各的。
             "prior_observations": [_fact_observation(row) for row in prior_rows],
             "rejected_optical": rejected_optical,
+            # 下载机用像元产品补序列时，这些日期也不能再补回来。
+            "ndvi_dip_excluded_dates": sorted(dip_dates),
             "phase": phase,
             "prior_comparison": prior_cmp,
             "weather_summary": snapshot.get("weather_summary")
